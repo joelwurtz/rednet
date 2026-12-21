@@ -33,6 +33,24 @@ impl core::fmt::Debug for ObjectKey {
     }
 }
 
+/// Identifier of a registry. Every object is bound to exactly one registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RegistryId([u8; 32]);
+
+impl RegistryId {
+    /// Wraps a raw registry identifier.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Raw identifier bytes.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
 /// BLAKE3 digest identifying a byte string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Digest([u8; 32]);
@@ -53,6 +71,7 @@ impl Digest {
 /// anything about its content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
+    registry: RegistryId,
     id: Digest,
     scheme: Scheme,
     sealed_len: u64,
@@ -60,6 +79,12 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// Registry the object belongs to.
+    #[must_use]
+    pub fn registry(&self) -> RegistryId {
+        self.registry
+    }
+
     /// Identifier of the object: digest of its sealed (encrypted) bytes.
     #[must_use]
     pub fn id(&self) -> Digest {
@@ -126,11 +151,12 @@ impl Fragment {
 /// Fails if the scheme cannot be encoded (unsupported fragment counts) or
 /// the object is too large.
 pub fn encode(
+    registry: RegistryId,
     plaintext: &[u8],
     key: &ObjectKey,
     scheme: Scheme,
 ) -> Result<(Manifest, Vec<Fragment>), EncodeError> {
-    let sealed = seal(plaintext, key)?;
+    let sealed = seal(registry, plaintext, key)?;
     let sealed_len = u64::try_from(sealed.len()).map_err(|_| EncodeError::TooLarge)?;
     let shards = split(&sealed, scheme)?;
     let fragment_digests = shards.iter().map(|shard| Digest::of(shard)).collect();
@@ -140,6 +166,7 @@ pub fn encode(
         .map(|(bytes, index)| Fragment { index, bytes })
         .collect();
     let manifest = Manifest {
+        registry,
         id: Digest::of(&sealed),
         scheme,
         sealed_len,
@@ -166,12 +193,28 @@ pub fn decode(
         return Err(DecodeError::Corrupted);
     }
     sealed.truncate(sealed_len);
-    open(&sealed, key)
+    open(manifest.registry, &sealed, key)
 }
 
-fn seal(plaintext: &[u8], key: &ObjectKey) -> Result<Vec<u8>, EncodeError> {
+/// Associated data binding a sealed object to its format and registry.
+fn seal_aad(registry: RegistryId) -> [u8; SEAL_AAD_V1.len() + 32] {
+    let mut aad = [0; SEAL_AAD_V1.len() + 32];
+    let (prefix, suffix) = aad.split_at_mut(SEAL_AAD_V1.len());
+    prefix.copy_from_slice(SEAL_AAD_V1);
+    suffix.copy_from_slice(&registry.0);
+    aad
+}
+
+fn seal(registry: RegistryId, plaintext: &[u8], key: &ObjectKey) -> Result<Vec<u8>, EncodeError> {
+    // The nonce must depend on every input of the AEAD (associated data
+    // included): reusing a nonce with different associated data would reuse
+    // the one-time Poly1305 key and allow forgeries.
+    let aad = seal_aad(registry);
     let nonce_key = blake3::derive_key(NONCE_CONTEXT_V1, &key.0);
-    let derived = blake3::keyed_hash(&nonce_key, plaintext);
+    let derived = blake3::Hasher::new_keyed(&nonce_key)
+        .update(&aad)
+        .update(plaintext)
+        .finalize();
     let nonce_bytes: [u8; NONCE_LEN] = derived.as_bytes()[..NONCE_LEN]
         .try_into()
         .map_err(|_| EncodeError::Encryption)?;
@@ -182,7 +225,7 @@ fn seal(plaintext: &[u8], key: &ObjectKey) -> Result<Vec<u8>, EncodeError> {
             &nonce,
             Payload {
                 msg: plaintext,
-                aad: SEAL_AAD_V1,
+                aad: &aad,
             },
         )
         .map_err(|_| EncodeError::Encryption)?;
@@ -192,7 +235,7 @@ fn seal(plaintext: &[u8], key: &ObjectKey) -> Result<Vec<u8>, EncodeError> {
     Ok(sealed)
 }
 
-fn open(sealed: &[u8], key: &ObjectKey) -> Result<Vec<u8>, DecodeError> {
+fn open(registry: RegistryId, sealed: &[u8], key: &ObjectKey) -> Result<Vec<u8>, DecodeError> {
     let (nonce_bytes, ciphertext) = sealed
         .split_at_checked(NONCE_LEN)
         .ok_or(DecodeError::Corrupted)?;
@@ -204,7 +247,7 @@ fn open(sealed: &[u8], key: &ObjectKey) -> Result<Vec<u8>, DecodeError> {
             &XNonce::from(nonce_bytes),
             Payload {
                 msg: ciphertext,
-                aad: SEAL_AAD_V1,
+                aad: &seal_aad(registry),
             },
         )
         .map_err(|_| DecodeError::Decryption)
@@ -333,6 +376,8 @@ mod tests {
 
     const FOUR_OF_SIX: Scheme = Scheme::ErasureCoding { data: 4, total: 6 };
 
+    const REGISTRY: RegistryId = RegistryId::from_bytes([1; 32]);
+
     fn key() -> ObjectKey {
         ObjectKey::from_bytes([7; 32])
     }
@@ -341,7 +386,8 @@ mod tests {
     fn object_round_trips_through_all_its_fragments() {
         let plaintext = b"family photos, 2026 summer".repeat(100);
 
-        let (manifest, fragments) = encode(&plaintext, &key(), FOUR_OF_SIX).expect("encode");
+        let (manifest, fragments) =
+            encode(REGISTRY, &plaintext, &key(), FOUR_OF_SIX).expect("encode");
         let decoded = decode(&manifest, &fragments, &key()).expect("decode");
 
         assert_eq!(fragments.len(), 6);
@@ -350,7 +396,8 @@ mod tests {
     #[test]
     fn object_survives_losing_any_two_of_six_fragments() {
         let plaintext = b"tax return 2025.pdf".repeat(50);
-        let (manifest, fragments) = encode(&plaintext, &key(), FOUR_OF_SIX).expect("encode");
+        let (manifest, fragments) =
+            encode(REGISTRY, &plaintext, &key(), FOUR_OF_SIX).expect("encode");
 
         for lost_a in 0..6 {
             for lost_b in (lost_a + 1)..6 {
@@ -376,7 +423,8 @@ mod tests {
     #[test]
     fn tampered_fragment_is_ignored_when_enough_intact_ones_remain() {
         let plaintext = b"wedding video".repeat(200);
-        let (manifest, mut fragments) = encode(&plaintext, &key(), FOUR_OF_SIX).expect("encode");
+        let (manifest, mut fragments) =
+            encode(REGISTRY, &plaintext, &key(), FOUR_OF_SIX).expect("encode");
         fragments[1] = tamper(&fragments[1]);
 
         let decoded = decode(&manifest, &fragments, &key()).expect("5 intact fragments");
@@ -387,7 +435,8 @@ mod tests {
     #[test]
     fn tampered_fragment_does_not_count_towards_the_minimum() {
         let plaintext = b"wedding video".repeat(200);
-        let (manifest, fragments) = encode(&plaintext, &key(), FOUR_OF_SIX).expect("encode");
+        let (manifest, fragments) =
+            encode(REGISTRY, &plaintext, &key(), FOUR_OF_SIX).expect("encode");
         let mut four: Vec<Fragment> = fragments[..4].to_vec();
         four[2] = tamper(&four[2]);
 
@@ -401,7 +450,8 @@ mod tests {
     }
     #[test]
     fn wrong_key_cannot_decrypt_the_object() {
-        let (manifest, fragments) = encode(b"private notes", &key(), FOUR_OF_SIX).expect("encode");
+        let (manifest, fragments) =
+            encode(REGISTRY, b"private notes", &key(), FOUR_OF_SIX).expect("encode");
 
         let other = ObjectKey::from_bytes([8; 32]);
 
@@ -415,7 +465,7 @@ mod tests {
     fn replicated_object_is_readable_from_any_single_copy() {
         let plaintext = b"grandma's recipes".repeat(30);
         let scheme = Scheme::Replication { copies: 3 };
-        let (manifest, fragments) = encode(&plaintext, &key(), scheme).expect("encode");
+        let (manifest, fragments) = encode(REGISTRY, &plaintext, &key(), scheme).expect("encode");
 
         for copy in &fragments {
             let decoded = decode(&manifest, std::slice::from_ref(copy), &key()).expect("decode");
@@ -425,23 +475,23 @@ mod tests {
 
     #[test]
     fn same_content_under_same_key_is_the_same_object() {
-        let (first, _) = encode(b"IMG_0001.jpg", &key(), FOUR_OF_SIX).expect("encode");
-        let (second, _) = encode(b"IMG_0001.jpg", &key(), FOUR_OF_SIX).expect("encode");
+        let (first, _) = encode(REGISTRY, b"IMG_0001.jpg", &key(), FOUR_OF_SIX).expect("encode");
+        let (second, _) = encode(REGISTRY, b"IMG_0001.jpg", &key(), FOUR_OF_SIX).expect("encode");
 
         assert_eq!(first.id(), second.id());
     }
 
     #[test]
     fn different_content_under_same_key_are_different_objects() {
-        let (first, _) = encode(b"IMG_0001.jpg", &key(), FOUR_OF_SIX).expect("encode");
-        let (second, _) = encode(b"IMG_0002.jpg", &key(), FOUR_OF_SIX).expect("encode");
+        let (first, _) = encode(REGISTRY, b"IMG_0001.jpg", &key(), FOUR_OF_SIX).expect("encode");
+        let (second, _) = encode(REGISTRY, b"IMG_0002.jpg", &key(), FOUR_OF_SIX).expect("encode");
 
         assert_ne!(first.id(), second.id());
     }
 
     #[test]
     fn empty_object_round_trips() {
-        let (manifest, fragments) = encode(b"", &key(), FOUR_OF_SIX).expect("encode");
+        let (manifest, fragments) = encode(REGISTRY, b"", &key(), FOUR_OF_SIX).expect("encode");
 
         assert_eq!(decode(&manifest, &fragments[2..], &key()), Ok(Vec::new()));
     }
@@ -449,7 +499,7 @@ mod tests {
     #[test]
     fn fragments_do_not_reveal_the_plaintext() {
         let plaintext = b"SECRET-MARKER-".repeat(64);
-        let (_, fragments) = encode(&plaintext, &key(), FOUR_OF_SIX).expect("encode");
+        let (_, fragments) = encode(REGISTRY, &plaintext, &key(), FOUR_OF_SIX).expect("encode");
 
         for fragment in &fragments {
             assert!(
@@ -472,7 +522,7 @@ mod tests {
         ) {
             let data = total / 2;
             let scheme = Scheme::ErasureCoding { data, total };
-            let (manifest, fragments) = encode(&plaintext, &key(), scheme).expect("encode");
+            let (manifest, fragments) = encode(REGISTRY, &plaintext, &key(), scheme).expect("encode");
 
             // Keep exactly `data` fragments, chosen pseudo-randomly from the seed.
             let mut kept = fragments;
@@ -485,5 +535,20 @@ mod tests {
 
             proptest::prop_assert_eq!(decode(&manifest, &kept, &key()), Ok(plaintext));
         }
+    }
+    #[test]
+    fn object_cannot_be_replayed_in_another_registry() {
+        let (manifest, fragments) =
+            encode(REGISTRY, b"family album", &key(), FOUR_OF_SIX).expect("encode");
+
+        let replayed = Manifest {
+            registry: RegistryId::from_bytes([2; 32]),
+            ..manifest
+        };
+
+        assert_eq!(
+            decode(&replayed, &fragments, &key()),
+            Err(DecodeError::Decryption)
+        );
     }
 }

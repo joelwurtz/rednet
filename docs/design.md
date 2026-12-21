@@ -122,7 +122,7 @@ n fragments ──► placement sur n nœuds fiables distincts (domaines de pann
 
 - Hash : **BLAKE3**. Signatures : **ed25519**.
 - **Déduplication uniquement intra-utilisateur** (jamais entre utilisateurs : le chiffrement convergent révèlerait qui possède quel fichier).
-- **Chiffrement déterministe (type SIV)** : le nonce (192 bits) est dérivé par BLAKE3 d'une sous-clé de la clé de l'objet et du contenu en clair. Un même contenu sous une même clé donne donc le même objet (déduplication possible entre les appareils d'un même utilisateur), et deux contenus différents ne partagent jamais de nonce. Seule fuite : l'égalité de deux contenus chiffrés sous la même clé.
+- **Chiffrement déterministe (type SIV)** : le nonce (192 bits) est dérivé par BLAKE3 (sous-clé de la clé de l'objet) de **toutes** les entrées du chiffrement : données associées (version de format + identifiant du registre) et contenu en clair. Les données associées lient chaque objet à son registre. Un même contenu sous une même clé donne donc le même objet (déduplication possible entre les appareils d'un même utilisateur), et deux contenus différents ne partagent jamais de nonce. Seule fuite : l'égalité de deux contenus chiffrés sous la même clé.
 - **Identifiant d'objet** = BLAKE3 des octets scellés (nonce + texte chiffré + tag). Le manifeste contient l'empreinte de chaque fragment : un fragment altéré est écarté avant reconstruction et ne compte pas dans les k nécessaires.
 - **Réplication** (moins de 4 nœuds fiables) : chaque fragment est une copie complète des octets scellés, lisible seule.
 
