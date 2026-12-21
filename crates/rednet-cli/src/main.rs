@@ -448,6 +448,9 @@ fn main() -> anyhow::Result<()> {
             "Write down your recovery phrase and keep it offline. It is the only way to recover your data:\n"
         );
         eprintln!("    {}\n", words.as_str().unwrap_or_default());
+        eprintln!(
+            "Once other members have joined, protect this phrase with social recovery:\n    rednet recovery --threshold 2 <member-id> <member-id> <member-id>\n"
+        );
     }
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())

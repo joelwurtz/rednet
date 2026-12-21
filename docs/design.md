@@ -1,6 +1,6 @@
 # rednet — Document de design
 
-> Statut : design validé (v1), aucune implémentation encore.
+> Statut : v1 implémentée (jalons 1 à 7). Les clients Windows et macOS restent à valider sur leurs systèmes (voir `AGENTS.md`).
 > Dernière mise à jour : 2026-12-21
 
 ## 1. Vision
