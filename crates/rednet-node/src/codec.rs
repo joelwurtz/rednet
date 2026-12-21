@@ -2,6 +2,7 @@
 
 use rednet_core::object::{Digest, Fragment, Manifest};
 use rednet_core::placement::NodeId;
+use rednet_core::record::Record;
 use serde::{Deserialize, Serialize};
 
 use crate::message::{Located, Message, PlacementRecord, QuotaId, Refusal};
@@ -67,6 +68,24 @@ enum Wire {
     ChallengeReply {
         request: u64,
         proof: Option<Vec<u8>>,
+    },
+    PutRecord {
+        request: u64,
+        record: Vec<u8>,
+    },
+    RecordAck {
+        request: u64,
+    },
+    GetRecords {
+        request: u64,
+        id: [u8; 32],
+    },
+    RecordsReply {
+        request: u64,
+        records: Vec<Vec<u8>>,
+    },
+    Release {
+        object: [u8; 32],
     },
 }
 
@@ -210,6 +229,22 @@ pub fn encode_message(message: &Message) -> Vec<u8> {
             request: *request,
             proof: proof.clone(),
         },
+        Message::PutRecord { request, record } => Wire::PutRecord {
+            request: *request,
+            record: record.to_bytes(),
+        },
+        Message::RecordAck { request } => Wire::RecordAck { request: *request },
+        Message::GetRecords { request, id } => Wire::GetRecords {
+            request: *request,
+            id: *id.as_bytes(),
+        },
+        Message::RecordsReply { request, records } => Wire::RecordsReply {
+            request: *request,
+            records: records.iter().map(Record::to_bytes).collect(),
+        },
+        Message::Release { object } => Wire::Release {
+            object: *object.as_bytes(),
+        },
     };
     framed(&wire)
 }
@@ -285,6 +320,25 @@ pub fn decode_message(bytes: &[u8]) -> Result<Message, CodecError> {
             chunk,
         },
         Wire::ChallengeReply { request, proof } => Message::ChallengeReply { request, proof },
+        Wire::PutRecord { request, record } => Message::PutRecord {
+            request,
+            record: Record::from_bytes(&record).map_err(|_| CodecError::Malformed)?,
+        },
+        Wire::RecordAck { request } => Message::RecordAck { request },
+        Wire::GetRecords { request, id } => Message::GetRecords {
+            request,
+            id: Digest::from_bytes(id),
+        },
+        Wire::RecordsReply { request, records } => Message::RecordsReply {
+            request,
+            records: records
+                .iter()
+                .map(|r| Record::from_bytes(r).map_err(|_| CodecError::Malformed))
+                .collect::<Result<_, _>>()?,
+        },
+        Wire::Release { object } => Message::Release {
+            object: Digest::from_bytes(object),
+        },
     })
 }
 
@@ -297,6 +351,10 @@ pub struct Snapshot {
     pub staged: Vec<(Located, u64)>,
     /// Objects owned by the node's user.
     pub catalog: Vec<Located>,
+    /// When each hosted object was first committed here.
+    pub committed: Vec<(Digest, u64)>,
+    /// Mutable record versions held.
+    pub records: Vec<Record>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -304,6 +362,8 @@ struct WireSnapshot {
     hosted: Vec<WireLocated>,
     staged: Vec<(WireLocated, u64)>,
     catalog: Vec<WireLocated>,
+    committed: Vec<([u8; 32], u64)>,
+    records: Vec<Vec<u8>>,
 }
 
 impl Snapshot {
@@ -318,6 +378,12 @@ impl Snapshot {
                 .map(|(l, t)| (located_to_wire(l), *t))
                 .collect(),
             catalog: self.catalog.iter().map(located_to_wire).collect(),
+            committed: self
+                .committed
+                .iter()
+                .map(|(o, t)| (*o.as_bytes(), *t))
+                .collect(),
+            records: self.records.iter().map(Record::to_bytes).collect(),
         })
     }
 
@@ -343,6 +409,16 @@ impl Snapshot {
                 .catalog
                 .into_iter()
                 .map(located_from_wire)
+                .collect::<Result<_, _>>()?,
+            committed: wire
+                .committed
+                .into_iter()
+                .map(|(o, t)| (Digest::from_bytes(o), t))
+                .collect(),
+            records: wire
+                .records
+                .iter()
+                .map(|r| Record::from_bytes(r).map_err(|_| CodecError::Malformed))
                 .collect::<Result<_, _>>()?,
         })
     }
@@ -460,6 +536,8 @@ mod tests {
             hosted: vec![located.clone()],
             staged: vec![(located.clone(), 42)],
             catalog: vec![located],
+            committed: vec![(Digest::from_bytes([5; 32]), 7)],
+            records: Vec::new(),
         };
 
         assert_eq!(Snapshot::from_bytes(&snapshot.to_bytes()), Ok(snapshot));

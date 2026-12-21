@@ -2,6 +2,7 @@
 
 use rednet_core::object::{Digest, Fragment, Manifest};
 use rednet_core::placement::NodeId;
+use rednet_core::record::Record;
 
 /// Quota an object counts against: the owner's user identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -169,5 +170,37 @@ pub enum Message {
         request: u64,
         /// Bao slice of the challenged chunk.
         proof: Option<Vec<u8>>,
+    },
+    /// Stores a version of a mutable record.
+    PutRecord {
+        /// Request identifier (0: no acknowledgement wanted).
+        request: u64,
+        /// The record.
+        record: Record,
+    },
+    /// The record version is stored.
+    RecordAck {
+        /// Request identifier.
+        request: u64,
+    },
+    /// Asks for the current versions of a record.
+    GetRecords {
+        /// Request identifier.
+        request: u64,
+        /// Record identifier.
+        id: Digest,
+    },
+    /// Current versions of a record held by the sender.
+    RecordsReply {
+        /// Request identifier.
+        request: u64,
+        /// Versions not dominated by another.
+        records: Vec<Record>,
+    },
+    /// The object's owner no longer needs it: holders may delete it once
+    /// the minimum retention has elapsed.
+    Release {
+        /// Object.
+        object: Digest,
     },
 }

@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rednet_core::object::{Digest, Fragment, Manifest, RegistryId, rebuild, reencode};
 use rednet_core::placement::{self, Candidate, FailureDomain, NodeId, Request};
 use rednet_core::proof;
+use rednet_core::record::{self, Record};
 use rednet_core::redundancy::{RedundancyPlan, RedundancyPolicy, Scheme};
 
 pub use message::{Located, Message, PlacementRecord, QuotaId, Refusal};
@@ -34,6 +35,11 @@ const SECOND: Time = 1000;
 const MINUTE: Time = 60 * SECOND;
 const HOUR: Time = 60 * MINUTE;
 const DAY: Time = 24 * HOUR;
+
+/// Holders of each mutable record.
+const RECORD_REPLICAS: usize = 5;
+/// Largest record payload accepted (a very large directory).
+const MAX_RECORD_LEN: usize = 16 * 1024 * 1024;
 
 /// Tunables of a node. Defaults follow `docs/design.md`.
 #[derive(Debug, Clone)]
@@ -68,6 +74,8 @@ pub struct NodeConfig {
     pub uptime_window: Time,
     /// Quota this node's user uploads against.
     pub quota: QuotaId,
+    /// Objects cannot be deleted before they were stored this long.
+    pub retention_min: Time,
 }
 
 impl NodeConfig {
@@ -90,6 +98,7 @@ impl NodeConfig {
             reliable_uptime_percent: 90,
             uptime_window: 30 * DAY,
             quota: QuotaId::default(),
+            retention_min: 7 * DAY,
         }
     }
 }
@@ -148,6 +157,23 @@ pub enum Event {
         object: Digest,
         /// New scheme.
         scheme: Scheme,
+    },
+    /// A record version was stored by a majority of its holders.
+    RecordStored {
+        /// Record.
+        id: Digest,
+    },
+    /// A record version could not be stored.
+    RecordFailed {
+        /// Record.
+        id: Digest,
+    },
+    /// Current versions of a record, merged from its holders.
+    Records {
+        /// Record.
+        id: Digest,
+        /// Versions not dominated by another (empty if none exists).
+        records: Vec<Record>,
     },
     /// A holder failed a proof-of-storage challenge.
     AuditFailed {
@@ -254,6 +280,15 @@ struct Repair {
 }
 
 #[derive(Debug)]
+struct RecordOp {
+    expected: usize,
+    answers: usize,
+    records: Vec<Record>,
+    started: Time,
+    write: bool,
+}
+
+#[derive(Debug)]
 struct Read {
     located: Located,
     got: BTreeMap<u16, Fragment>,
@@ -263,6 +298,12 @@ struct Read {
 
 #[derive(Debug, Clone, Copy)]
 enum Pending {
+    RecordPut {
+        id: Digest,
+    },
+    RecordGet {
+        id: Digest,
+    },
     RepairFetch {
         object: Digest,
     },
@@ -317,6 +358,10 @@ pub struct Node<S: Store> {
     catalog: BTreeMap<Digest, Located>,
     missing: BTreeSet<(Digest, u16)>,
     quotas: Option<BTreeMap<QuotaId, u64>>,
+    device_quotas: BTreeMap<NodeId, QuotaId>,
+    committed_at: BTreeMap<Digest, Time>,
+    records: BTreeMap<Digest, Vec<Record>>,
+    record_ops: BTreeMap<Digest, RecordOp>,
     uploads: BTreeMap<Digest, Upload>,
     repairs: BTreeMap<Digest, Repair>,
     reads: BTreeMap<Digest, Read>,
@@ -346,6 +391,10 @@ impl<S: Store> Node<S> {
             catalog: BTreeMap::new(),
             missing: BTreeSet::new(),
             quotas: None,
+            device_quotas: BTreeMap::new(),
+            committed_at: BTreeMap::new(),
+            records: BTreeMap::new(),
+            record_ops: BTreeMap::new(),
             uploads: BTreeMap::new(),
             repairs: BTreeMap::new(),
             reads: BTreeMap::new(),
@@ -404,6 +453,8 @@ impl<S: Store> Node<S> {
             hosted: self.objects.values().cloned().collect(),
             staged: self.staged.values().cloned().collect(),
             catalog: self.catalog.values().cloned().collect(),
+            committed: self.committed_at.iter().map(|(o, t)| (*o, *t)).collect(),
+            records: self.records.values().flatten().cloned().collect(),
         }
     }
 
@@ -420,6 +471,184 @@ impl<S: Store> Node<S> {
         }
         for located in snapshot.catalog {
             self.catalog.insert(located.placement.object, located);
+        }
+        self.committed_at.extend(snapshot.committed);
+        for record in snapshot.records {
+            self.keep_record(record);
+        }
+    }
+
+    /// Maps registry devices to their user's quota (to authorise releases).
+    pub fn set_device_quotas(&mut self, devices: BTreeMap<NodeId, QuotaId>) {
+        self.device_quotas = devices;
+    }
+
+    /// Record versions held by this node.
+    #[must_use]
+    pub fn records(&self) -> &BTreeMap<Digest, Vec<Record>> {
+        &self.records
+    }
+
+    /// Nodes responsible for a record: the best-ranked reliable nodes.
+    fn record_holders(&self, id: Digest) -> Vec<NodeId> {
+        let mut candidates: Vec<NodeId> = self
+            .placement_candidates()
+            .into_iter()
+            .map(|c| c.node)
+            .collect();
+        candidates.sort_by_key(|n| core::cmp::Reverse(placement::score(id, *n)));
+        candidates.truncate(RECORD_REPLICAS);
+        candidates
+    }
+
+    /// Adds a version to the local frontier; returns whether it was new.
+    fn keep_record(&mut self, record: Record) -> bool {
+        if !record.is_valid() || record.payload().len() > MAX_RECORD_LEN {
+            return false;
+        }
+        let versions = self.records.entry(record.id()).or_default();
+        if versions
+            .iter()
+            .any(|v| v == &record || v.dominates(&record))
+        {
+            return false;
+        }
+        versions.push(record);
+        let merged = record::frontier(core::mem::take(versions));
+        *versions = merged;
+        true
+    }
+
+    /// Stores a new version of a record on its holders.
+    ///
+    /// Completion is reported by [`Event::RecordStored`] or
+    /// [`Event::RecordFailed`].
+    pub fn put_record(&mut self, record: Record) {
+        let id = record.id();
+        let holders = self.record_holders(id);
+        if holders.is_empty() {
+            self.emit(Event::RecordFailed { id });
+            self.flush();
+            return;
+        }
+        self.record_ops.insert(
+            id,
+            RecordOp {
+                expected: holders.len() / 2 + 1,
+                answers: 0,
+                records: Vec::new(),
+                started: self.now,
+                write: true,
+            },
+        );
+        for holder in holders {
+            let request = self.request(Pending::RecordPut { id });
+            self.send(
+                holder,
+                Message::PutRecord {
+                    request,
+                    record: record.clone(),
+                },
+            );
+        }
+        self.flush();
+    }
+
+    /// Fetches the current versions of a record from its holders.
+    ///
+    /// Completion is reported by [`Event::Records`].
+    pub fn get_records(&mut self, id: Digest) {
+        let holders = self.record_holders(id);
+        if holders.is_empty() {
+            let records = self.records.get(&id).cloned().unwrap_or_default();
+            self.emit(Event::Records { id, records });
+            self.flush();
+            return;
+        }
+        self.record_ops.insert(
+            id,
+            RecordOp {
+                expected: holders.len() / 2 + 1,
+                answers: 0,
+                records: Vec::new(),
+                started: self.now,
+                write: false,
+            },
+        );
+        for holder in holders {
+            let request = self.request(Pending::RecordGet { id });
+            self.send(holder, Message::GetRecords { request, id });
+        }
+        self.flush();
+    }
+
+    /// Tells the holders of an owned object that it is no longer needed.
+    /// They delete it once the registry's minimum retention has elapsed.
+    pub fn release(&mut self, object: Digest) {
+        let Some(located) = self.catalog.remove(&object) else {
+            return;
+        };
+        let holders: BTreeSet<NodeId> = located.placement.holders.iter().copied().collect();
+        for holder in holders {
+            self.send(holder, Message::Release { object });
+        }
+        self.flush();
+    }
+
+    fn on_release(&mut self, from: NodeId, object: Digest) {
+        let Some(located) = self.objects.get(&object) else {
+            return;
+        };
+        let owner_quota = located.placement.quota;
+        let sender_quota = if from == self.id {
+            Some(self.config.quota)
+        } else {
+            self.device_quotas.get(&from).copied()
+        };
+        if sender_quota != Some(owner_quota) {
+            return; // only the owner's devices may release
+        }
+        let stored_at = self.committed_at.get(&object).copied().unwrap_or(self.now);
+        if self.now.saturating_sub(stored_at) < self.config.retention_min {
+            return; // too early: versions are protected (ransomware)
+        }
+        for key in self.store.keys().unwrap_or_default() {
+            if key.object == object {
+                let _ = self.store.remove(&key);
+            }
+        }
+        self.objects.remove(&object);
+        self.committed_at.remove(&object);
+    }
+
+    fn on_record_answer(&mut self, request: u64, records: Option<Vec<Record>>) {
+        let Some((pending, _)) = self.requests.remove(&request) else {
+            return;
+        };
+        let (Pending::RecordPut { id } | Pending::RecordGet { id }) = pending else {
+            return;
+        };
+        let Some(op) = self.record_ops.get_mut(&id) else {
+            return;
+        };
+        op.answers += 1;
+        if let Some(records) = records {
+            op.records
+                .extend(records.into_iter().filter(|r| r.id() == id && r.is_valid()));
+        }
+        if op.answers >= op.expected
+            && let Some(op) = self.record_ops.remove(&id)
+        {
+            if op.write {
+                self.emit(Event::RecordStored { id });
+            } else {
+                let mut all = op.records;
+                all.extend(self.records.get(&id).cloned().unwrap_or_default());
+                self.emit(Event::Records {
+                    id,
+                    records: record::frontier(all),
+                });
+            }
         }
     }
 
@@ -832,6 +1061,21 @@ impl<S: Store> Node<S> {
                     .and_then(|f| proof::prove(f.bytes(), chunk).ok());
                 self.send(from, Message::ChallengeReply { request, proof });
             }
+            Message::PutRecord { request, record } => {
+                self.keep_record(record);
+                if request != 0 {
+                    self.send(from, Message::RecordAck { request });
+                }
+            }
+            Message::RecordAck { request } => self.on_record_answer(request, None),
+            Message::GetRecords { request, id } => {
+                let records = self.records.get(&id).cloned().unwrap_or_default();
+                self.send(from, Message::RecordsReply { request, records });
+            }
+            Message::RecordsReply { request, records } => {
+                self.on_record_answer(request, Some(records))
+            }
+            Message::Release { object } => self.on_release(from, object),
             Message::ChallengeReply { request, proof } => {
                 self.on_challenge_reply(request, proof.as_deref())
             }
@@ -1072,7 +1316,9 @@ impl<S: Store> Node<S> {
             .retain(|(o, i)| *o != object || still_missing.contains(i));
         if mine.is_empty() {
             self.objects.remove(&object);
+            self.committed_at.remove(&object);
         } else {
+            self.committed_at.entry(object).or_insert(self.now);
             self.objects.insert(object, located);
         }
     }
@@ -1148,7 +1394,7 @@ impl<S: Store> Node<S> {
                     self.advance_repair(object);
                 }
             }
-            Pending::Audit { .. } => {}
+            Pending::Audit { .. } | Pending::RecordPut { .. } | Pending::RecordGet { .. } => {}
         }
     }
 
@@ -1337,6 +1583,30 @@ impl<S: Store> Node<S> {
 
         self.repairs.retain(|_, r| now - r.started < 3 * timeout);
 
+        let late: Vec<Digest> = self
+            .record_ops
+            .iter()
+            .filter(|(_, op)| now - op.started >= timeout)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in late {
+            let Some(op) = self.record_ops.remove(&id) else {
+                continue;
+            };
+            if op.write {
+                self.emit(Event::RecordFailed { id });
+            } else {
+                // Answer with what arrived: an unreachable holder must not
+                // make a directory unreadable.
+                let mut all = op.records;
+                all.extend(self.records.get(&id).cloned().unwrap_or_default());
+                self.emit(Event::Records {
+                    id,
+                    records: record::frontier(all),
+                });
+            }
+        }
+
         let ttl = self.config.stage_ttl;
         let stale: Vec<(Digest, u64)> = self
             .staged
@@ -1400,7 +1670,29 @@ impl<S: Store> Node<S> {
         );
     }
 
+    /// Pushes the records this node holds to the other holders.
+    fn sync_records(&mut self) {
+        let ids: Vec<Digest> = self.records.keys().copied().collect();
+        for id in ids {
+            let holders = self.record_holders(id);
+            let versions = self.records.get(&id).cloned().unwrap_or_default();
+            let me = self.id;
+            for holder in holders.into_iter().filter(|h| *h != me) {
+                for record in &versions {
+                    self.send(
+                        holder,
+                        Message::PutRecord {
+                            request: 0,
+                            record: record.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     fn scan(&mut self) {
+        self.sync_records();
         let target = self.plan().ok().map(|p| p.scheme());
         let objects: Vec<Located> = self.objects.values().cloned().collect();
         for located in objects {

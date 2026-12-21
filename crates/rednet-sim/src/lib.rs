@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 
 use rednet_core::object::{self, Digest, Fragment, ObjectKey, RegistryId};
 use rednet_core::placement::{FailureDomain, NodeId};
+use rednet_core::record::Record;
 use rednet_core::redundancy::RedundancyPolicy;
 use rednet_node::{
     Event, Located, MemStore, Member, Message, Node, NodeConfig, Output, QuotaId, SlotKey, Store,
@@ -86,6 +87,7 @@ pub fn sim_config(policy: RedundancyPolicy) -> NodeConfig {
         max_concurrent_repairs: 8,
         suspect_after_failures: 3,
         uptime_window: 600_000,
+        retention_min: 60_000,
         ..NodeConfig::new(REGISTRY)
     }
 }
@@ -239,8 +241,93 @@ impl Sim {
 
     fn broadcast_members(&mut self) {
         let members: Vec<Member> = self.nodes.values().map(|n| n.member.clone()).collect();
+        // Each simulated node is its own user.
+        let devices: BTreeMap<NodeId, QuotaId> = self
+            .nodes
+            .keys()
+            .map(|n| (*n, QuotaId(*n.as_bytes())))
+            .collect();
         for sim_node in self.nodes.values_mut() {
             sim_node.node.set_members(members.clone());
+            sim_node.node.set_device_quotas(devices.clone());
+        }
+    }
+
+    /// Stores a record version through `client`; returns whether a majority
+    /// of its holders acknowledged it.
+    pub fn put_record(&mut self, client: NodeId, record: Record) -> bool {
+        let id = record.id();
+        let start = self.events.len();
+        self.with_node(client, |n| n.put_record(record));
+        self.wait(start, 30_000, |node, e| {
+            (node == client).then_some(()).and_then(|()| match e {
+                Event::RecordStored { id: i } if *i == id => Some(true),
+                Event::RecordFailed { id: i } if *i == id => Some(false),
+                _ => None,
+            })
+        })
+        .unwrap_or(false)
+    }
+
+    /// Reads the current versions of a record through `client`.
+    pub fn get_records(&mut self, client: NodeId, id: Digest) -> Vec<Record> {
+        let start = self.events.len();
+        self.with_node(client, |n| n.get_records(id));
+        self.wait(start, 30_000, |node, e| match e {
+            Event::Records { id: i, records } if node == client && *i == id => {
+                Some(records.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
+    }
+
+    /// Whether `node` holds a version of record `id`.
+    #[must_use]
+    pub fn holds_record(&self, node: NodeId, id: Digest) -> bool {
+        self.node(node).records().contains_key(&id)
+    }
+
+    /// Puts an object back in `client`'s catalog after a release attempt.
+    pub fn remember_again(&mut self, client: NodeId, object: Digest) {
+        if let Some(located) = self.latest(object) {
+            self.with_node(client, |n| n.remember(located));
+        }
+    }
+
+    /// Makes `node` send a release for an object it does not own.
+    pub fn forge_release(&mut self, node: NodeId, object: Digest) {
+        if let Some(located) = self.latest(object) {
+            self.with_node(node, |n| {
+                n.remember(located);
+                n.release(object);
+            });
+        }
+    }
+
+    /// Asks `client`'s holders to delete an object it owns.
+    pub fn release(&mut self, client: NodeId, object: Digest) {
+        self.with_node(client, |n| n.release(object));
+    }
+
+    fn wait<R>(
+        &mut self,
+        start: usize,
+        timeout: Time,
+        matcher: impl Fn(NodeId, &Event) -> Option<R>,
+    ) -> Option<R> {
+        let deadline = self.now + timeout;
+        loop {
+            if let Some(found) = self.events[start..]
+                .iter()
+                .find_map(|(n, e)| matcher(*n, e))
+            {
+                return Some(found);
+            }
+            if self.now >= deadline {
+                return None;
+            }
+            self.step();
         }
     }
 

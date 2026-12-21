@@ -692,6 +692,8 @@ impl Actor {
             Event::Reencoded { object, scheme } => {
                 tracing::info!(object = %hex::encode(object.as_bytes()), ?scheme, "re-encoded");
             }
+            // Records are used by the file system layer.
+            Event::RecordStored { .. } | Event::RecordFailed { .. } | Event::Records { .. } => {}
             Event::AuditFailed { peer, .. } => {
                 tracing::warn!(peer = %hex::encode(peer.as_bytes()), "proof of storage failed");
             }
@@ -761,11 +763,7 @@ impl Actor {
         }
     }
 
-    fn put_file(
-        &mut self,
-        path: &str,
-        reply: Reply,
-    ) -> anyhow::Result<()> {
+    fn put_file(&mut self, path: &str, reply: Reply) -> anyhow::Result<()> {
         match self.start_put(path) {
             Ok((id, key, true)) => {
                 self.puts.insert(id, (reply, key));
@@ -798,12 +796,7 @@ impl Actor {
         Ok((id, key, true))
     }
 
-    fn get_file(
-        &mut self,
-        reference: &str,
-        path: String,
-        reply: Reply,
-    ) -> anyhow::Result<()> {
+    fn get_file(&mut self, reference: &str, path: String, reply: Reply) -> anyhow::Result<()> {
         let parsed = reference
             .split_once(':')
             .ok_or_else(|| anyhow!("malformed reference"))

@@ -8,4 +8,5 @@ pub mod format;
 pub mod object;
 pub mod placement;
 pub mod proof;
+pub mod record;
 pub mod redundancy;
