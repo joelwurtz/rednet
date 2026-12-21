@@ -30,6 +30,12 @@ impl ObjectKey {
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
+
+    /// Raw key material (to store it inside an encrypted directory).
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.0
+    }
 }
 
 impl core::fmt::Debug for ObjectKey {

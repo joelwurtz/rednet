@@ -1,0 +1,25 @@
+[package]
+name = "rednet-fs"
+description = "rednet file system: encrypted tree, versions, conflicts, retention, local cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+chacha20poly1305.workspace = true
+postcard.workspace = true
+rednet-core = { path = "../rednet-core" }
+rednet-registry = { path = "../rednet-registry" }
+serde.workspace = true
+thiserror.workspace = true
+
+
+[dev-dependencies]
+tempfile = "3"
+tokio.workspace = true
+
+[lints]
+workspace = true
