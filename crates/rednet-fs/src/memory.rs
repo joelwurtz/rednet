@@ -161,6 +161,8 @@ impl Backend for MemoryBackend {
     }
 
     async fn get_records(&self, id: Digest) -> Result<Vec<Record>, FsError> {
+        // Like a network round trip: let other tasks run in between.
+        tokio::task::yield_now().await;
         Ok(self.raw_records(id))
     }
 

@@ -16,6 +16,7 @@ rednet-core = { path = "../rednet-core" }
 rednet-registry = { path = "../rednet-registry" }
 serde.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true }
 
 
 [dev-dependencies]

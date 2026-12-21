@@ -298,6 +298,10 @@ pub struct Fs<B> {
     members: Mutex<Option<Members>>,
     grants: Mutex<BTreeMap<String, Grant>>,
     public: Mutex<Option<(DirCap, u64)>>,
+    /// Updates of one directory are serialized within this process, so that
+    /// successive saves from this device never look concurrent (which would
+    /// create conflict copies).
+    locks: Mutex<BTreeMap<Digest, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     /// Directory listings are reused for this long before refetching.
     pub dir_ttl_ms: u64,
 }
@@ -384,6 +388,7 @@ impl<B: Backend> Fs<B> {
             members: Mutex::new(None),
             grants: Mutex::new(BTreeMap::new()),
             public: Mutex::new(None),
+            locks: Mutex::new(BTreeMap::new()),
             dir_ttl_ms: 1_000,
         })
     }
@@ -524,6 +529,12 @@ impl<B: Backend> Fs<B> {
         if !ctx.cap.can_write() {
             return Err(FsError::ReadOnly);
         }
+        let lock = self
+            .locks
+            .lock()
+            .map(|mut l| l.entry(ctx.cap.id()).or_default().clone())
+            .map_err(|_| FsError::Backend("lock poisoned".into()))?;
+        let _guard = lock.lock().await;
         // The raw state is extended: others' invalid operations are kept
         // (they are filtered on read; dropping them would not undo them).
         let records = self.backend.get_records(ctx.cap.id()).await?;

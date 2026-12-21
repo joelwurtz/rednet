@@ -343,3 +343,29 @@ async fn invalid_paths_are_rejected() {
     );
     assert_eq!(fs.read("/missing/file").await, Err(FsError::NotFound));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_saves_from_one_device_are_versions_not_conflicts() {
+    let (backend, cache) = (MemoryBackend::new(), tempfile::tempdir().expect("tmp"));
+    let fs = std::sync::Arc::new(mount(&backend, 1, &cache));
+
+    let saves: Vec<_> = (0..5u8)
+        .map(|i| {
+            let fs = fs.clone();
+            tokio::spawn(async move { fs.write("/notes.txt", &[i; 10]).await })
+        })
+        .collect();
+    for save in saves {
+        save.await.expect("join").expect("write");
+    }
+
+    let names: Vec<String> = fs
+        .read_dir("/")
+        .await
+        .expect("ls")
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["notes.txt"]);
+    assert_eq!(fs.versions("/notes.txt").await.expect("versions").len(), 5);
+}
