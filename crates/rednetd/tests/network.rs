@@ -127,6 +127,25 @@ async fn family_registry_over_the_network() {
         })
         .await;
     }
+    // Each node tells how it reaches the others (here: directly, no relay).
+    eventually(
+        "member 1 reports a direct link to every other node",
+        async || {
+            let status = ok(&daemons[1], Request::Status).await;
+            let routes: Vec<String> = status["registry"]["nodes"]
+                .as_array()
+                .map(|nodes| {
+                    nodes
+                        .iter()
+                        .map(|n| n["link"]["route"].as_str().unwrap_or("none").to_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            routes.iter().filter(|r| *r == "direct").count() == 3
+                && routes.iter().filter(|r| *r == "self").count() == 1
+        },
+    )
+    .await;
     let status = ok(&daemons[1], Request::Status).await;
     assert_eq!(
         status["registry"]["redundancy"]["scheme"],
@@ -193,6 +212,84 @@ async fn family_registry_over_the_network() {
             .filter(|l| l.contains("storage node registered"))
             .count()
             == 4
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admins_name_the_registry_relays() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let d = daemon(dir.path()).await;
+    ok(
+        &d,
+        Request::Create {
+            registry: "famille".into(),
+            user: "Alice".into(),
+            device: "NAS".into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        ok(&d, Request::Status).await["registry"]["relays"],
+        serde_json::json!([])
+    );
+
+    let relay = "https://relay.example.org/?token=s3cret".to_owned();
+    ok(
+        &d,
+        Request::SetRelays {
+            relays: vec![relay.clone()],
+        },
+    )
+    .await;
+    assert_eq!(
+        ok(&d, Request::Status).await["registry"]["relays"],
+        serde_json::json!([relay])
+    );
+
+    // Invitations carry the relays, so that a newcomer can reach the
+    // registry through them; such a link is accepted.
+    let invite = ok(
+        &d,
+        Request::Invite {
+            admin: false,
+            confirm: false,
+            valid_hours: 1,
+        },
+    )
+    .await;
+    let link = invite["link"].as_str().expect("link").to_owned();
+    assert!(link.ends_with(&format!("#{relay}")), "{link}");
+    let newcomer_dir = tempfile::tempdir().expect("tmp");
+    let newcomer = daemon(newcomer_dir.path()).await;
+    ok(
+        &newcomer,
+        Request::Join {
+            link,
+            user: "Bob".into(),
+            device: "PC".into(),
+        },
+    )
+    .await;
+    eventually("the newcomer joins", async || members(&newcomer).await == 2).await;
+
+    // A malformed URL is refused and changes nothing.
+    assert!(
+        d.request(Request::SetRelays {
+            relays: vec!["not a url".into()],
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        ok(&d, Request::Status).await["registry"]["relays"],
+        serde_json::json!([relay])
+    );
+
+    // Back to the public relays.
+    ok(&d, Request::SetRelays { relays: vec![] }).await;
+    assert_eq!(
+        ok(&d, Request::Status).await["registry"]["relays"],
+        serde_json::json!([])
     );
 }
 

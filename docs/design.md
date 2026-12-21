@@ -293,9 +293,11 @@ Mise en œuvre : le journal d'un dossier est l'historique de ses opérations sig
 
 ## 11. Réseau
 
-- **iroh** (QUIC, traversée de NAT, relais).
-- **Relais publics d'iroh par défaut** ; chaque registre peut configurer son **propre relais**.
+- **iroh** (QUIC, traversée de NAT, relais). Aucun port à ouvrir : ouverture automatique sur la box (UPnP, NAT-PMP, PCP) quand elle l'accepte, sinon perçage de NAT, sinon passage par un relais.
+- **Relais publics d'iroh par défaut** ; chaque registre peut configurer son **propre relais** (`rednet relays`, admins, effet immédiat). Un relais peut être réservé au registre par un **jeton** (`https://relais/?token=…`) ; le jeton circule dans un en-tête, jamais dans l'URL. Les nœuds basculent sur les relais du registre à chaud, et le **lien d'invitation les transporte** (après `#`) pour qu'un nouveau venu derrière un NAT strict puisse rejoindre. Kit d'hébergement : `packaging/relay/` (serveur relais d'iroh, certificat Let's Encrypt).
 - Le relais ne voit pas le contenu, mais voit IP et volumes.
+- La découverte du relais d'un pair passe encore par l'annuaire DNS d'iroh (publication signée : clé, adresses, relais). Sans relais (`--no-relay`, par exemple quand tous les nœuds sont sur un même réseau Tailscale), seules les connexions directes et les adresses diffusées entre nœuds servent.
+- L'état de chaque nœud de stockage indique comment il est joint : **direct** ou **via relais**, avec le temps d'aller-retour. Un nœud vu « via relais » mérite une redirection de port (UDP) sur sa box.
 
 ### 11.1 Démon et transport
 

@@ -248,6 +248,16 @@ enum Command {
         #[arg(long)]
         unlimited_to: Option<u8>,
     },
+    /// Names the registry's own relays (admins), used when nodes cannot
+    /// connect directly; `rednet status` lists them.
+    Relays {
+        /// Relay URLs, e.g. https://relay.example.org/?token=SECRET
+        /// (the token is the one set on the relay server).
+        urls: Vec<String>,
+        /// Go back to the public relays.
+        #[arg(long, conflicts_with = "urls")]
+        public: bool,
+    },
     /// Sets how many days your old versions are kept.
     Retention {
         /// Days (at least the registry's minimum).
@@ -387,6 +397,12 @@ fn request(command: Command) -> anyhow::Result<Value> {
             "cmd": "bandwidth", "up_kbps": up, "down_kbps": down,
             "unlimited_from": unlimited_from, "unlimited_to": unlimited_to,
         }),
+        Command::Relays { urls, public } => {
+            if urls.is_empty() && !public {
+                anyhow::bail!("give the relay URLs, or --public for the public relays");
+            }
+            json!({ "cmd": "set_relays", "relays": urls })
+        }
         Command::Retention { days } => json!({ "cmd": "retention", "days": days }),
         Command::PurgeVersions => json!({ "cmd": "purge_versions", "mnemonic": ask_mnemonic()? }),
         Command::RecoveryShare { user } => json!({ "cmd": "recovery_share", "user": user }),

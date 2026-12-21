@@ -150,6 +150,12 @@ pub enum Request {
         /// New settings.
         params: Params,
     },
+    /// Names the registry's own relays (admins); none means the public
+    /// relays. `?token=…` restricts a relay to the registry's nodes.
+    SetRelays {
+        /// Relay URLs.
+        relays: Vec<String>,
+    },
     /// Declares this device as a storage node.
     RegisterNode {
         /// Failure domain.
@@ -399,7 +405,9 @@ impl Daemon {
             .map(|s| s.params.relays)
             .unwrap_or_default();
         let relays = match &config.relays {
-            Relays::Public if !registry_relays.is_empty() => Relays::Custom(registry_relays),
+            Relays::Public if !registry_relays.is_empty() => {
+                Relays::Custom(registry_relays.clone())
+            }
             other => other.clone(),
         };
         let (transport, incoming) = Transport::bind(TransportConfig {
@@ -460,6 +468,7 @@ impl Daemon {
             settings: load_settings(&config.dir),
             purge_master: None,
             limits: rednet_net::Limits::default(),
+            relays: registry_relays,
         };
         actor.peers.insert(node_id, address.clone());
         actor.refresh();
@@ -635,6 +644,8 @@ struct Actor {
     dir: PathBuf,
     identity: Identity,
     transport: Transport,
+    /// Registry relays the transport currently uses (empty: public relays).
+    relays: Vec<String>,
     node: Node<DiskStore>,
     log: OpLog,
     persisted: BTreeSet<OpHash>,
@@ -737,6 +748,16 @@ impl Actor {
             }
         }
         self.node.set_members(members);
+        // The registry's relays apply at once, without restarting.
+        if state.params.relays != self.relays {
+            self.relays.clone_from(&state.params.relays);
+            let (transport, relays) = (self.transport.clone(), self.relays.clone());
+            tokio::spawn(async move {
+                if let Err(e) = transport.set_relays(&relays).await {
+                    tracing::warn!(error = %e, "registry relays not applied");
+                }
+            });
+        }
         let params = &state.params;
         let config = self.node.config_mut();
         config.registry = state.id;
@@ -1745,16 +1766,39 @@ impl Actor {
                 let expires = now_ms() + u64::from(valid_hours) * 3_600_000;
                 self.append(secret.invite(role, expires, confirm))?;
                 let registry = self.log.registry().map(hex::encode).unwrap_or_default();
-                let link = format!(
+                let mut link = format!(
                     "rednet:{registry}:{}:{}",
                     hex::encode(secret.as_bytes()),
                     self.transport.address()
                 );
+                // The registry's relays, for a newcomer behind a strict NAT.
+                if !self.relays.is_empty() {
+                    link = format!("{link}#{}", self.relays.join(","));
+                }
                 Ok(json!({ "link": link, "public": hex::encode(secret.public()) }))
             }
             Request::Join { link, user, device } => {
                 if self.log.registry().is_some() {
                     bail!("this device already belongs to a registry");
+                }
+                let (link, relays) = link.split_once('#').unwrap_or((&link, ""));
+                let relays: Vec<String> = relays
+                    .split(',')
+                    .filter(|r| !r.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                for relay in &relays {
+                    rednet_net::relay_config(relay)?;
+                }
+                if !relays.is_empty() {
+                    // Reach the registry through its relays from the start.
+                    self.relays.clone_from(&relays);
+                    let transport = self.transport.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = transport.set_relays(&relays).await {
+                            tracing::warn!(error = %e, "invitation relays not applied");
+                        }
+                    });
                 }
                 let mut parts = link.splitn(4, ':');
                 let (Some("rednet"), Some(registry), Some(secret), Some(peer)) =
@@ -1814,6 +1858,19 @@ impl Actor {
                 user: UserId(hex32(&user)?),
             }),
             Request::SetParams { params } => self.simple(Body::SetParams(params)),
+            Request::SetRelays { relays } => {
+                for relay in &relays {
+                    // ',' and '#' separate relays in invitation links.
+                    if relay.contains([',', '#']) {
+                        bail!("a relay URL cannot contain ',' or '#': {relay}");
+                    }
+                    rednet_net::relay_config(relay)?;
+                }
+                let state = self.state().ok_or_else(|| anyhow!("not in a registry"))?;
+                let mut params = state.params;
+                params.relays = relays;
+                self.simple(Body::SetParams(params))
+            }
             Request::RegisterNode {
                 domain,
                 capacity_bytes,
@@ -2014,13 +2071,30 @@ impl Actor {
                 })
             })
             .collect();
+        let links: BTreeMap<NodeId, rednet_net::Link> =
+            self.transport.links().into_iter().collect();
+        let me = self.transport.id();
         let nodes: Vec<Value> = state
             .nodes
             .iter()
             .map(|(device, n)| {
+                let id = NodeId::from_bytes(device.0);
+                // How this node is reached: "direct" means no relay in between.
+                let link = if id == me {
+                    json!({ "route": "self" })
+                } else {
+                    links.get(&id).map_or(Value::Null, |l| json!({
+                        "route": match l.route {
+                            rednet_net::Route::Direct => "direct",
+                            rednet_net::Route::Relay => "relay",
+                        },
+                        "rtt_ms": l.rtt.as_millis(),
+                    }))
+                };
                 json!({
                     "device": hex::encode(device.0),
                     "domain": n.domain,
+                    "link": link,
                     "capacity_bytes": n.capacity_bytes,
                     "uptime_percent": self.node.uptime_percent(NodeId::from_bytes(device.0)),
                     "peer": self.node.peer_info(NodeId::from_bytes(device.0)).map(|(free, unseen, answered)| json!({
@@ -2050,6 +2124,7 @@ impl Actor {
             "nodes": nodes,
             "pending": pending,
             "single_admin_warning": state.has_single_admin(),
+            "relays": state.params.relays,
             "redundancy": plan.map(|p| json!({
                 "scheme": format!("{:?}", p.scheme()),
                 "tolerated_losses": p.tolerated_losses(),

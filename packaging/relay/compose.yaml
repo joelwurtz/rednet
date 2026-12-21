@@ -1,0 +1,21 @@
+# The registry's own relay, on a server with a public IP (small VPS, or a
+# home server with ports 80, 443 and 7842/udp forwarded) and a DNS name:
+#   docker compose up -d
+# then, from an admin's machine:
+#   rednet relays "https://relay.example.org/?token=<RELAY_TOKEN>"
+services:
+  relay:
+    build: .
+    container_name: rednet-relay
+    restart: unless-stopped
+    environment:
+      RELAY_HOSTNAME: relay.example.org
+      RELAY_CONTACT: admin@example.org
+      # Long random secret: openssl rand -hex 32
+      RELAY_TOKEN: change-me
+    volumes:
+      - ./certs:/certs
+    ports:
+      - "80:80"
+      - "443:443"
+      - "7842:7842/udp"

@@ -29,6 +29,15 @@ function statusLabel(raw) {
   return { Active: "Actif", Pending: "En attente", Leaving: "Départ annoncé", Left: "Parti", Excluded: "Exclu", Purged: "Supprimé" }[kind] ?? raw;
 }
 
+// How a storage node is reached: directly, or through a relay (slower,
+// worth a port forward on that node's router).
+function linkLabel(link) {
+  if (!link) return "pas de connexion ouverte";
+  if (link.route === "self") return "cette machine";
+  const rtt = link.rtt_ms != null ? ` (${link.rtt_ms} ms)` : "";
+  return link.route === "direct" ? `directe${rtt}` : `via relais${rtt}`;
+}
+
 function size(bytes) {
   const units = ["o", "Ko", "Mo", "Go", "To"];
   let i = 0;
@@ -105,7 +114,9 @@ async function refresh() {
     ),
   );
   $("#nodes tbody").replaceChildren(
-    ...registry.nodes.map((n) => row([n.domain, size(n.capacity_bytes), n.uptime_percent == null ? "en mesure…" : `${n.uptime_percent} %`])),
+    ...registry.nodes.map((n) =>
+      row([n.domain, size(n.capacity_bytes), n.uptime_percent == null ? "en mesure…" : `${n.uptime_percent} %`, linkLabel(n.link)]),
+    ),
   );
   $("#pending tbody").replaceChildren(
     ...registry.pending.map((p) =>

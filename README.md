@@ -26,7 +26,22 @@ docker compose exec -it rednet rednet add-device <adresse d'un de vos appareils>
 docker compose exec rednet rednet serve --domain maison-alice --capacity 2T
 ```
 
-Les données vont dans `./data` (à placer sur le gros volume) ; `PUID`/`PGID` choisissent l'utilisateur propriétaire. Ouvrir le port UDP 4433 sur la box permet des connexions directes ; sinon, le trafic passe par les relais. Sans Docker : `docker build -t rednet .` depuis ce dépôt, ou le script d'installation ci-dessus.
+Les données vont dans `./data` (à placer sur le gros volume) ; `PUID`/`PGID` choisissent l'utilisateur propriétaire. Sans Docker : `docker build -t rednet .` depuis ce dépôt, ou le script d'installation ci-dessus.
+
+## Réseau : box, relais, Tailscale
+
+Aucun port à ouvrir en général : les nœuds ouvrent eux-mêmes un port sur la box quand elle l'accepte (UPnP), sinon percent le NAT, et en dernier recours passent par un relais (qui ne voit que du chiffré). `rednet status` et l'app indiquent pour chaque nœud si la connexion est **directe** ou **via relais** ; pour un nœud toujours « via relais » (CGNAT, box 4G), rediriger vers lui son port UDP (fixé par `REDNET_BIND`, 4433 dans l'image Docker) ou demander une IP publique à l'opérateur.
+
+**Relais du registre.** Par défaut, les relais publics d'iroh servent. Pour ne pas en dépendre, un admin héberge son propre relais sur un serveur avec une IP publique et un nom DNS (petit VPS par exemple), avec [`packaging/relay/compose.yaml`](packaging/relay/compose.yaml) (`RELAY_HOSTNAME`, `RELAY_CONTACT`, `RELAY_TOKEN`), puis le déclare :
+
+```bash
+rednet relays "https://relais.example.org/?token=<RELAY_TOKEN>"   # tous les nœuds basculent
+rednet relays --public                                              # retour aux relais publics
+```
+
+Le jeton réserve le relais aux nœuds du registre ; les liens d'invitation transportent les relais du registre.
+
+**Tailscale.** Ça marche tel quel : les nœuds annoncent aussi leur adresse Tailscale et l'utilisent entre eux. Si **tous** les nœuds sont dans le même tailnet, `REDNET_NO_RELAY=true` (ou `rednetd --no-relay`) supprime tout relais public ; en Docker, utiliser alors `network_mode: host` pour que le conteneur voie l'interface Tailscale.
 
 ## En ligne de commande
 

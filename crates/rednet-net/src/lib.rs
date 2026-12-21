@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{Connection, presets};
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey};
+use iroh::{Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMode, RelayUrl, SecretKey};
 use rednet_core::placement::NodeId;
 use tokio::sync::mpsc;
 
@@ -60,6 +60,60 @@ pub enum Relays {
     Disabled,
     /// The registry's own relays (URLs), e.g. on an admin's server.
     Custom(Vec<String>),
+}
+
+/// Parses a relay entry of the registry: an `https://` URL, with
+/// `?token=…` for a relay that only accepts the registry's nodes.
+///
+/// # Errors
+///
+/// Fails on malformed URLs.
+pub fn relay_config(entry: &str) -> Result<RelayConfig, NetError> {
+    let parsed: RelayUrl = entry
+        .parse()
+        .map_err(|e| NetError::Bind(format!("relay {entry}: {e}")))?;
+    let token = parsed
+        .query_pairs()
+        .find(|(key, _)| key == "token")
+        .map(|(_, value)| value.into_owned());
+    // The token travels in a header, not in the URL.
+    let mut url = (*parsed).clone();
+    url.set_query(None);
+    let config = RelayConfig::from(RelayUrl::from(url));
+    Ok(match token {
+        Some(token) => config.with_auth_token(token),
+        None => config,
+    })
+}
+
+/// The relays a node uses for `entries` (the registry's list): the public
+/// relays when the registry names none.
+fn relay_configs(entries: &[String]) -> Result<Vec<Arc<RelayConfig>>, NetError> {
+    if entries.is_empty() {
+        return Ok(iroh::defaults::prod::default_relay_map().relays());
+    }
+    entries
+        .iter()
+        .map(|entry| relay_config(entry).map(Arc::new))
+        .collect()
+}
+
+/// How a peer is currently reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Straight to the peer's address (possibly after hole punching).
+    Direct,
+    /// Through a relay server: works everywhere, but slower and shared.
+    Relay,
+}
+
+/// An open connection to a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link {
+    /// Path currently used for data.
+    pub route: Route,
+    /// Round-trip time estimate.
+    pub rtt: std::time::Duration,
 }
 
 /// Transport settings.
@@ -157,6 +211,8 @@ pub struct Transport {
     incoming: mpsc::Sender<Incoming>,
     lookup: MemoryLookup,
     connections: Arc<Mutex<HashMap<NodeId, Connection>>>,
+    /// Relays currently in use.
+    relay_urls: Arc<Mutex<Vec<RelayUrl>>>,
 }
 
 impl core::fmt::Debug for Transport {
@@ -186,16 +242,18 @@ impl Transport {
             Relays::Public => Endpoint::builder(presets::N0),
             // Direct connections only: no relay, no public address lookup.
             Relays::Disabled => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
-            Relays::Custom(urls) => {
-                let map: iroh::RelayMap = urls
-                    .iter()
-                    .map(|u| {
-                        u.parse::<iroh::RelayUrl>()
-                            .map_err(|e| NetError::Bind(format!("relay {u}: {e}")))
-                    })
-                    .collect::<Result<_, _>>()?;
+            Relays::Custom(entries) => {
+                let map: iroh::RelayMap = relay_configs(entries)?.into_iter().collect();
                 Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(map))
             }
+        };
+        let relay_urls = match &config.relays {
+            Relays::Disabled => Vec::new(),
+            Relays::Public => relay_configs(&[])?.iter().map(|c| c.url.clone()).collect(),
+            Relays::Custom(entries) => relay_configs(entries)?
+                .iter()
+                .map(|c| c.url.clone())
+                .collect(),
         };
         let mut builder = builder
             .secret_key(SecretKey::from_bytes(&config.secret))
@@ -219,6 +277,7 @@ impl Transport {
             incoming: tx.clone(),
             lookup,
             connections: Arc::new(Mutex::new(HashMap::new())),
+            relay_urls: Arc::new(Mutex::new(relay_urls)),
         };
         let acceptor = transport.clone();
         tokio::spawn(async move { acceptor.accept_loop(tx).await });
@@ -301,6 +360,67 @@ impl Transport {
             self.down.clone(),
         ));
         Ok(connection)
+    }
+
+    /// Switches to the registry's relays (`entries`; the public relays when
+    /// empty) without restarting. Does nothing when relays are disabled.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a malformed entry; the relays in use are then kept.
+    pub async fn set_relays(&self, entries: &[String]) -> Result<(), NetError> {
+        if self.relays == Relays::Disabled {
+            return Ok(());
+        }
+        let configs = relay_configs(entries)?;
+        let previous = self
+            .relay_urls
+            .lock()
+            .map(|urls| urls.clone())
+            .unwrap_or_default();
+        for config in &configs {
+            self.endpoint
+                .insert_relay(config.url.clone(), config.clone())
+                .await;
+        }
+        for url in previous
+            .iter()
+            .filter(|url| !configs.iter().any(|c| &c.url == *url))
+        {
+            self.endpoint.remove_relay(url).await;
+        }
+        if let Ok(mut urls) = self.relay_urls.lock() {
+            *urls = configs.iter().map(|c| c.url.clone()).collect();
+        }
+        Ok(())
+    }
+
+    /// Peers with an open connection, and how each is reached.
+    #[must_use]
+    pub fn links(&self) -> Vec<(NodeId, Link)> {
+        let Ok(connections) = self.connections.lock() else {
+            return Vec::new();
+        };
+        connections
+            .iter()
+            .filter(|(_, connection)| connection.close_reason().is_none())
+            .filter_map(|(peer, connection)| {
+                let paths = connection.paths();
+                let path = paths.iter().find(|p| p.is_selected())?;
+                let route = if path.is_relay() {
+                    Route::Relay
+                } else {
+                    Route::Direct
+                };
+                Some((
+                    *peer,
+                    Link {
+                        route,
+                        rtt: path.rtt(),
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Changes the bandwidth limits (`docs/design.md` §5.3).
@@ -467,6 +587,39 @@ mod tests {
             (reply.from, reply.payload.as_slice()),
             (bob.id(), &b"reply"[..])
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn links_tell_a_peer_reached_directly() {
+        let (alice, _alice_rx) = local(3).await;
+        let (bob, mut bob_rx) = local(4).await;
+        let bob_id = alice.add_address(&bob.address()).expect("address");
+        assert!(alice.links().is_empty(), "no link before any exchange");
+
+        alice
+            .send(bob_id, Channel::Node, b"hello")
+            .await
+            .expect("send");
+        bob_rx.recv().await.expect("msg");
+
+        let links = alice.links();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, bob_id);
+        assert_eq!(links[0].1.route, Route::Direct);
+    }
+
+    #[test]
+    fn relay_entries_may_carry_an_access_token() {
+        let open = relay_config("https://relay.example.org/").expect("open relay");
+        assert_eq!(open.url.as_str(), "https://relay.example.org/");
+        assert_eq!(open.auth_token, None);
+
+        let restricted =
+            relay_config("https://relay.example.org/?token=s3cret").expect("restricted relay");
+        assert_eq!(restricted.url.as_str(), "https://relay.example.org/");
+        assert_eq!(restricted.auth_token.as_deref(), Some("s3cret"));
+
+        assert!(relay_config("not a url").is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
