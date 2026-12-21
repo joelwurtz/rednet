@@ -1,0 +1,20 @@
+# rednet node with Docker Compose (Synology Container Manager, TrueNAS,
+# Unraid, CasaOS, OpenMediaVault…):
+#   docker compose up -d
+#   docker compose exec -it rednet rednet add-device <address of one of your devices> --device nas
+#     (or, for a new member: rednet join 'rednet:…' --user <name> --device nas)
+#   docker compose exec rednet rednet serve --domain <home> --capacity 2T
+services:
+  rednet:
+    image: ghcr.io/joelwurtz/rednet:latest
+    container_name: rednet
+    restart: unless-stopped
+    volumes:
+      # Fragments hosted for the registry go here: put it on the big disk.
+      - ./data:/data
+    environment:
+      # Owner of ./data on the NAS (see `id` on the NAS).
+      PUID: "1000"
+      PGID: "1000"
+    ports:
+      - "4433:4433/udp"

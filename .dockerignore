@@ -1,0 +1,6 @@
+target
+apps/desktop/src-tauri/target
+apps/desktop/src-tauri/binaries
+clients/macos/build
+clients/macos/.derived
+.git

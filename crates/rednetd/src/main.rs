@@ -14,7 +14,7 @@ struct Args {
     #[arg(long, env = "REDNET_DIR", default_value = "~/.rednet")]
     dir: String,
     /// Address to listen on (e.g. 0.0.0.0:4433).
-    #[arg(long)]
+    #[arg(long, env = "REDNET_BIND")]
     bind: Option<std::net::SocketAddr>,
     /// Disable relays (direct connections only).
     #[arg(long)]

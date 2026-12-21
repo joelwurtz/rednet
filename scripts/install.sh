@@ -18,8 +18,8 @@ done
 command -v systemctl >/dev/null || { echo "systemd is required" >&2; exit 1; }
 
 case "$(uname -m)" in
-  x86_64) TARGET="x86_64-unknown-linux-gnu" ;;
-  aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+  x86_64) TARGET="x86_64-unknown-linux-musl" ;;
+  aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
   *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
 esac
 

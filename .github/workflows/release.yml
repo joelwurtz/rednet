@@ -58,12 +58,84 @@ jobs:
         with:
           name: installers-${{ matrix.target }}
           path: apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/
-      - if: runner.os == 'Linux' && startsWith(github.ref, 'refs/tags/')
-        name: Server tarball (scripts/install.sh)
+
+  # Static binaries for servers and NAS (scripts/install.sh, Docker image).
+  server:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: |
+          export "CC_$(echo ${{ matrix.target }} | tr - _)=musl-gcc"
+          cargo build --release --locked --target ${{ matrix.target }} -p rednetd -p rednet-cli
+      - name: Archive
+        run: |
+          mkdir -p dist/${{ matrix.arch }}
+          cp target/${{ matrix.target }}/release/rednetd target/${{ matrix.target }}/release/rednet dist/${{ matrix.arch }}/
+          tar -czf rednet-${{ matrix.target }}.tar.gz -C dist/${{ matrix.arch }} .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-${{ matrix.arch }}
+          path: dist/${{ matrix.arch }}/
+      - if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload ${{ github.ref_name }} rednet-${{ matrix.target }}.tar.gz --clobber
+
+  # Multi-architecture image ghcr.io/<owner>/rednet, published on tags.
+  docker:
+    needs: server
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: server-*
+          path: dist
+      - name: Binaries per architecture
         run: |
-          mkdir dist
-          cp target/${{ matrix.target }}/release/rednetd target/${{ matrix.target }}/release/rednet dist/
-          tar -czf rednet-${{ matrix.target }}.tar.gz -C dist .
-          gh release upload ${{ github.ref_name }} rednet-${{ matrix.target }}.tar.gz --clobber
+          for arch in amd64 arm64; do mv dist/server-$arch dist/$arch; done
+          chmod +x dist/*/*
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/rednet
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') }}
+            type=sha
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: BINARIES=prebuilt
+          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

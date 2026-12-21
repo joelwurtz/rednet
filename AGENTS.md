@@ -39,7 +39,7 @@ Workspace Cargo, un crate par responsabilité (à créer au fil des jalons) :
 | `rednet-client` | Client du canal de contrôle ; implémente `Tree` pour les agents de session | 7 |
 | `apps/desktop/` | App de bureau Tauri (workspace séparé) : configuration, état, disque, zone de notification | 7 |
 | `clients/macos/` | Extension File Provider (Swift, XcodeGen) embarquée dans l'app | 7 |
-| `packaging/`, `scripts/` | Crochets de l'installeur Windows, unités systemd, script d'installation serveur | 7 |
+| `packaging/`, `scripts/`, `Dockerfile` | Crochets de l'installeur Windows, unités systemd, script d'installation serveur, image Docker pour NAS (binaires statiques musl, x86_64 et ARM64) | 7 |
 
 La logique métier (placement, réparation, registre, quotas) ne dépend **jamais** directement du réseau, du disque ou de l'horloge : elle passe par des traits injectables, pour pouvoir tourner dans `rednet-sim`.
 

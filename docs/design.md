@@ -311,7 +311,7 @@ Mise en œuvre : le journal d'un dossier est l'historique de ses opérations sig
 - **Service** : le nœud (stockage, registre, réseau) tourne en arrière-plan, même sans session ouverte — service Windows (compte système, données dans `%ProgramData%\rednet`), service systemd (utilisateur sur un poste, système sur un serveur), ou démon lancé par l'app sur macOS.
 - **Agent de session** : l'app de bureau (Tauri) tourne dans la session de l'utilisateur ; elle pilote le service par son canal de contrôle et porte le disque virtuel quand l'OS l'exige (Cloud Files sous Windows, enregistré par utilisateur avec son entrée dans le volet de navigation ; domaine File Provider sous macOS). Les opérations de fichier passent par le canal de contrôle (trait `Tree`).
 - Sous Windows, le pipe du service n'est accessible qu'au système, aux administrateurs et à l'utilisateur qui l'a installé (SID enregistré à l'installation).
-- **Installation** : installeur NSIS (Windows, installe et démarre le service), dmg (macOS, extension File Provider embarquée), paquets deb/rpm/AppImage (Linux, unité systemd utilisateur) et script `scripts/install.sh` pour les serveurs sans interface.
+- **Installation** : installeur NSIS (Windows, installe et démarre le service), dmg (macOS, extension File Provider embarquée), paquets deb/rpm/AppImage (Linux, unité systemd utilisateur) script `scripts/install.sh` pour les serveurs sans interface et image Docker multi-architecture (x86_64, ARM64) pour les NAS. Les binaires serveur sont statiques (musl) : ils tournent quelle que soit la libc du NAS.
 
 ## 12. Stack technique
 
