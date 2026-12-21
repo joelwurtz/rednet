@@ -1,0 +1,42 @@
+# XcodeGen description of the macOS app and its File Provider extension
+# (`xcodegen generate` creates Rednet.xcodeproj).
+name: Rednet
+options:
+  bundleIdPrefix: org.rednet
+  deploymentTarget:
+    macOS: "13.0"
+targets:
+  Rednet:
+    type: application
+    platform: macOS
+    sources: [RednetApp]
+    info:
+      path: RednetApp/Info.plist
+      properties:
+        CFBundleDisplayName: rednet
+        LSUIElement: false
+    entitlements:
+      path: RednetApp/Rednet.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups: [group.org.rednet]
+    dependencies:
+      - target: RednetFileProvider
+        embed: true
+  RednetFileProvider:
+    type: app-extension
+    platform: macOS
+    sources: [RednetFileProvider]
+    info:
+      path: RednetFileProvider/Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.fileprovider-nonui
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
+          NSExtensionFileProviderSupportsEnumeration: true
+    entitlements:
+      path: RednetFileProvider/RednetFileProvider.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups: [group.org.rednet]
+        com.apple.security.network.client: true
