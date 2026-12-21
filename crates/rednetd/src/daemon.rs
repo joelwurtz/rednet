@@ -18,7 +18,7 @@ use rednet_registry::actions::{InviteSecret, genesis, revoke_device, verificatio
 use rednet_registry::identity::{DeviceId, DeviceKey, MasterSecret, UserId, split_for_recovery};
 use rednet_registry::log::{OpLog, SyncMessage};
 use rednet_registry::op::{Body, OpHash, Params, Role, SignedOp};
-use rednet_registry::state::{State, Status};
+use rednet_registry::state::{Destructive, State, Status};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -2346,7 +2346,25 @@ impl Actor {
         let pending: Vec<Value> = state
             .pending
             .iter()
-            .map(|(op, p)| json!({ "op": hex::encode(op.0), "action": format!("{:?}", p.action), "effective_at": p.effective_at }))
+            .map(|(op, p)| {
+                let name = |u: &UserId| state.members.get(u).map(|m| m.profile.name.clone());
+                let (kind, target) = match &p.action {
+                    Destructive::Exclude(u) => ("exclude", name(u)),
+                    Destructive::Demote(u) => ("demote", name(u)),
+                    Destructive::Purge(u) => ("purge", name(u)),
+                    Destructive::Params(_) => ("params", None),
+                };
+                json!({
+                    "op": hex::encode(op.0),
+                    "action": format!("{:?}", p.action),
+                    "kind": kind,
+                    "target_name": target,
+                    "by": hex::encode(p.by.0),
+                    "by_name": name(&p.by),
+                    "mine": Some(p.by) == self.user(),
+                    "effective_at": p.effective_at,
+                })
+            })
             .collect();
         let quota = self.user().map(|u| {
             let usable = plan.map_or(0, |p| p.usable_percent());

@@ -2771,6 +2771,7 @@ name = "rednet-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "rednet-client",
  "rednet-cloudfiles",
