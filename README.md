@@ -4,30 +4,30 @@ Système de fichiers distribué et chiffré de bout en bout, partagé entre les 
 
 Le design complet est dans [`docs/design.md`](docs/design.md).
 
-## Démarrage rapide
+## Installation
+
+| Système | Comment |
+|---|---|
+| **Windows** | Installeur `rednet_x.y.z_x64-setup.exe` (page *Releases*) : installe l'app et le service rednet. Vos fichiers apparaissent dans l'Explorateur, sous « rednet » dans le volet de navigation. |
+| **macOS** | `rednet_x.y.z_aarch64.dmg` : glisser l'app dans Applications. Vos fichiers apparaissent dans Finder sous « rednet ». |
+| **Linux (bureau)** | Paquet `.deb`, `.rpm` ou AppImage. Le démon tourne en service utilisateur (`systemctl --user status rednetd`). |
+| **Linux (serveur, NAS)** | `curl -fsSL https://raw.githubusercontent.com/joelwurtz/rednet/main/scripts/install.sh \| sudo sh` |
+
+L'app permet de créer ou rejoindre un registre, de donner de l'espace, de voir l'état des membres et des nœuds, de régler la bande passante, le cache et la rétention, et de monter le disque.
+
+## En ligne de commande
 
 ```bash
-cargo build --release
-./target/release/rednetd &                      # le démon (données dans ~/.rednet)
-
-# Créer un registre (affiche votre phrase de récupération de 24 mots)
-rednet create famille --user Alice --device NAS
-rednet serve --domain maison-alice --capacity 2T   # donner de l'espace
-rednet invite                                       # lien d'invitation à transmettre
-
-# Sur la machine d'un autre membre
-rednet join 'rednet:…' --user Bob --device PC
-rednet serve --domain maison-bob --capacity 500G
-
-# Utiliser ses fichiers
-rednet mount ~/rednet                      # comme un disque (Linux ; Windows : dossier cloud)
-rednet upload photo.jpg /Photos/photo.jpg
-rednet versions /Photos/photo.jpg
+rednet create famille --user Alice --device NAS     # affiche votre phrase de récupération
+rednet serve --domain maison-alice --capacity 2T    # donner de l'espace
+rednet invite                                        # lien d'invitation à transmettre
+rednet join 'rednet:…' --user Bob --device PC        # sur la machine d'un autre membre
+rednet mount ~/rednet                                # le disque (Linux : FUSE ; Windows : dossier cloud)
 rednet share /Photos <id-membre> --write --hours 72
 rednet status
 ```
 
-`rednet --help` liste toutes les commandes (gouvernance, quotas, rétention, partage, audit, récupération).
+`rednet --help` liste toutes les commandes (gouvernance, quotas, rétention, partage, audit, récupération). Pour développer : `cargo build --release` (voir [`AGENTS.md`](AGENTS.md)).
 
 ## Organisation
 
@@ -40,7 +40,9 @@ rednet status
 | `rednet-net` | Transport iroh (QUIC, NAT, relais) |
 | `rednet-fs` | Arborescence chiffrée, versions, conflits, partage, espace public, audit |
 | `rednet-fuse` / `rednet-cloudfiles` / `clients/macos` | Disque virtuel Linux / Windows / macOS |
-| `rednetd` / `rednet-cli` | Démon et commande `rednet` |
+| `rednetd` / `rednet-cli` / `rednet-client` | Démon (service), commande `rednet`, client du canal de contrôle |
+| `rednet-winsvc` | Service Windows |
+| `apps/desktop` | App de bureau (Tauri) et installeurs |
 
 ## Licence
 

@@ -34,8 +34,12 @@ Workspace Cargo, un crate par responsabilité (à créer au fil des jalons) :
 | `rednet-cli` | Ligne de commande | 4 |
 | `rednet-fs` | Arborescence chiffrée (CRDT), versions, conflits, rétention, cache LRU | 5 |
 | `rednet-fuse` | Disque virtuel Linux (FUSE) avec spool d'écritures | 5 |
-| `rednet-cloudfiles` | Disque virtuel Windows (Cloud Files API) : réconciliation testée partout, couche Win32 | 7 |
-| `clients/macos/` | App et extension File Provider (Swift) pour macOS | 7 |
+| `rednet-cloudfiles` | Disque virtuel Windows (Cloud Files API, entrée du volet de navigation) : réconciliation testée partout, couche Win32 | 7 |
+| `rednet-winsvc` | Service Windows et pipe de contrôle restreint au propriétaire | 7 |
+| `rednet-client` | Client du canal de contrôle ; implémente `Tree` pour les agents de session | 7 |
+| `apps/desktop/` | App de bureau Tauri (workspace séparé) : configuration, état, disque, zone de notification | 7 |
+| `clients/macos/` | Extension File Provider (Swift, XcodeGen) embarquée dans l'app | 7 |
+| `packaging/`, `scripts/` | Crochets de l'installeur Windows, unités systemd, script d'installation serveur | 7 |
 
 La logique métier (placement, réparation, registre, quotas) ne dépend **jamais** directement du réseau, du disque ou de l'horloge : elle passe par des traits injectables, pour pouvoir tourner dans `rednet-sim`.
 
@@ -49,11 +53,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Les trois doivent passer avant tout commit. Pour Windows, vérifier aussi :
+Les trois doivent passer avant tout commit. L'app de bureau a son propre workspace (`apps/desktop/src-tauri`) : `apps/desktop/prepare-sidecars.sh` puis `cargo clippy` dans ce dossier. Pour Windows, vérifier aussi :
 
 ```bash
 cargo xwin clippy -p rednet-cloudfiles -p rednetd -p rednet-cli --target x86_64-pc-windows-msvc -- -D warnings
 ```
+
+## Tester sur Windows et macOS
+
+La CI (GitHub Actions) compile et teste sur Linux, Windows et macOS à chaque push ; le workflow `Release` lancé à la main produit les installeurs en artefacts. Pour un test réel :
+
+- **Windows** : VM `dockurr/windows` (conteneur `rednet-win`, SSH sur `127.0.0.1:2222`, dossier partagé `target/vmshare` vu comme `\\host.lan\Data`). Le disque virtuel doit tourner dans la session interactive : le lancer par une tâche planifiée « Interactive ».
+- **macOS** : VM `dockurr/macos` (conteneur `rednet-mac`, VNC sur `127.0.0.1:5901`, SSH sur `127.0.0.1:2223` une fois « Session à distance » activée).
 
 ## Règles non négociables
 
