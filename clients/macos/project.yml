@@ -1,28 +1,12 @@
-# XcodeGen description of the macOS app and its File Provider extension
-# (`xcodegen generate` creates Rednet.xcodeproj).
+# XcodeGen description of the File Provider extension embedded in the
+# rednet app (`xcodegen generate && xcodebuild -scheme RednetFileProvider`).
+# The host app itself is the Tauri desktop app (apps/desktop).
 name: Rednet
 options:
-  bundleIdPrefix: org.rednet
+  bundleIdPrefix: org.rednet.desktop
   deploymentTarget:
     macOS: "13.0"
 targets:
-  Rednet:
-    type: application
-    platform: macOS
-    sources: [RednetApp]
-    info:
-      path: RednetApp/Info.plist
-      properties:
-        CFBundleDisplayName: rednet
-        LSUIElement: false
-    entitlements:
-      path: RednetApp/Rednet.entitlements
-      properties:
-        com.apple.security.app-sandbox: true
-        com.apple.security.application-groups: [group.org.rednet]
-    dependencies:
-      - target: RednetFileProvider
-        embed: true
   RednetFileProvider:
     type: app-extension
     platform: macOS
@@ -30,6 +14,7 @@ targets:
     info:
       path: RednetFileProvider/Info.plist
       properties:
+        CFBundleDisplayName: rednet
         NSExtension:
           NSExtensionPointIdentifier: com.apple.fileprovider-nonui
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension

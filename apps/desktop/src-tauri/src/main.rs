@@ -1,0 +1,297 @@
+//! rednet desktop app: sets up a registry, shows the node's state, changes
+//! settings and keeps the virtual disk mounted. It runs in the user's
+//! session and drives the daemon (or Windows service) through its control
+//! channel (`docs/design.md` §11.1).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Manager, State, WindowEvent};
+
+/// Settings of the app itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AppSettings {
+    /// Where the virtual disk is mounted (remounted at start).
+    mountpoint: Option<String>,
+}
+
+struct App {
+    client: rednet_client::Client,
+    settings_file: PathBuf,
+    settings: Mutex<AppSettings>,
+    /// Runtime serving the Windows virtual disk callbacks.
+    #[cfg(windows)]
+    runtime: tokio::runtime::Runtime,
+    #[cfg(windows)]
+    mounted: Mutex<Option<rednet_cloudfiles::CloudMount>>,
+}
+
+fn daemon_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("REDNET_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = PathBuf::from(
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .unwrap_or_default(),
+    );
+    if cfg!(target_os = "macos") {
+        // Shared with the sandboxed File Provider extension.
+        return home.join("Library/Group Containers/group.org.rednet/rednet");
+    }
+    home.join(".rednet")
+}
+
+/// The daemon binary shipped next to the app (Tauri sidecar).
+fn sidecar(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.parent().map(PathBuf::from).unwrap_or_default();
+    dir.join(if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    })
+}
+
+/// Starts the daemon if it does not answer: the systemd user service on
+/// Linux, the bundled binary otherwise. On Windows the installer runs it as
+/// a service.
+fn ensure_daemon(client: &rednet_client::Client) {
+    let reachable = |client: &rednet_client::Client| {
+        let client = client.clone();
+        tauri::async_runtime::block_on(async move {
+            client.request(json!({ "cmd": "status" })).await.is_ok()
+        })
+    };
+    if cfg!(windows) || reachable(client) {
+        return;
+    }
+    if cfg!(target_os = "linux") {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "enable", "--now", "rednetd.service"])
+            .status();
+        for _ in 0..20 {
+            if reachable(client) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+    let dir = daemon_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::process::Command::new(sidecar("rednetd"))
+        .arg("--dir")
+        .arg(&dir)
+        .spawn()
+    {
+        eprintln!("cannot start rednetd: {e}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod file_provider {
+    //! Registers the rednet File Provider domain, so that the extension
+    //! shipped in the app shows the tree in Finder.
+    #![allow(unsafe_code)]
+
+    use block2::RcBlock;
+    use objc2_file_provider::{NSFileProviderDomain, NSFileProviderManager};
+    use objc2_foundation::{NSError, NSString};
+
+    pub fn register() {
+        let identifier = NSString::from_str("rednet");
+        let name = NSString::from_str("rednet");
+        let done = RcBlock::new(|error: *mut NSError| {
+            if !error.is_null() {
+                eprintln!("File Provider domain not registered");
+            }
+        });
+        // SAFETY: plain Objective-C calls with valid, retained arguments;
+        // the completion block is retained by the framework.
+        unsafe {
+            let domain = NSFileProviderDomain::initWithIdentifier_displayName(
+                NSFileProviderDomain::alloc(),
+                &identifier,
+                &name,
+            );
+            NSFileProviderManager::addDomain_completionHandler(&domain, &done);
+        }
+    }
+}
+
+impl App {
+    fn save(&self) {
+        if let Ok(settings) = self.settings.lock()
+            && let Ok(bytes) = serde_json::to_vec_pretty(&*settings)
+        {
+            let _ = std::fs::write(&self.settings_file, bytes);
+        }
+    }
+
+    #[cfg(windows)]
+    fn mount(&self, path: &str) -> Result<(), String> {
+        let tree = std::sync::Arc::new(self.client.clone());
+        let mount = rednet_cloudfiles::mount(
+            tree,
+            self.runtime.handle().clone(),
+            std::path::Path::new(path),
+        )
+        .map_err(|e| e.to_string())?;
+        if let Ok(mut slot) = self.mounted.lock() {
+            *slot = Some(mount);
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn mount(&self, path: &str) -> Result<(), String> {
+        // FUSE runs inside the daemon (a user service on Linux).
+        let client = self.client.clone();
+        let path = path.to_owned();
+        tauri::async_runtime::block_on(async move {
+            client
+                .request(json!({ "cmd": "mount", "mountpoint": path }))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    #[cfg(windows)]
+    fn unmount(&self) {
+        if let Ok(mut slot) = self.mounted.lock() {
+            *slot = None;
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn unmount(&self) {
+        let client = self.client.clone();
+        let _ = tauri::async_runtime::block_on(async move {
+            client.request(json!({ "cmd": "unmount" })).await
+        });
+    }
+}
+
+/// Forwards a request to the daemon (see `rednetd::Request`).
+#[tauri::command]
+async fn daemon(app: State<'_, App>, request: Value) -> Result<Value, String> {
+    app.client.request(request).await.map_err(|e| e.to_string())
+}
+
+/// Mounts the virtual disk and remembers where.
+#[tauri::command]
+fn mount_drive(app: State<'_, App>, path: String) -> Result<(), String> {
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    app.mount(&path)?;
+    if let Ok(mut settings) = app.settings.lock() {
+        settings.mountpoint = Some(path);
+    }
+    app.save();
+    Ok(())
+}
+
+/// Unmounts the virtual disk.
+#[tauri::command]
+fn unmount_drive(app: State<'_, App>) {
+    app.unmount();
+    if let Ok(mut settings) = app.settings.lock() {
+        settings.mountpoint = None;
+    }
+    app.save();
+}
+
+/// Where the disk is mounted, and the default place to mount it.
+#[tauri::command]
+fn drive(app: State<'_, App>) -> Value {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .unwrap_or_default();
+    let default = PathBuf::from(home).join("rednet").display().to_string();
+    let mounted = app.settings.lock().ok().and_then(|s| s.mountpoint.clone());
+    json!({ "mounted": mounted, "default": default, "platform": std::env::consts::OS })
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
+        .invoke_handler(tauri::generate_handler![
+            daemon,
+            mount_drive,
+            unmount_drive,
+            drive
+        ])
+        .setup(|tauri_app| {
+            let config_dir = tauri_app.path().app_config_dir()?;
+            std::fs::create_dir_all(&config_dir)?;
+            let settings_file = config_dir.join("settings.json");
+            let settings: AppSettings = std::fs::read(&settings_file)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            let client = rednet_client::Client::new(&daemon_dir());
+            ensure_daemon(&client);
+            #[cfg(target_os = "macos")]
+            file_provider::register();
+            let app = App {
+                client,
+                settings_file,
+                settings: Mutex::new(settings.clone()),
+                #[cfg(windows)]
+                runtime: tokio::runtime::Runtime::new()?,
+                #[cfg(windows)]
+                mounted: Mutex::new(None),
+            };
+            if let Some(path) = settings.mountpoint
+                && let Err(e) = app.mount(&path)
+            {
+                eprintln!("cannot remount {path}: {e}");
+            }
+            tauri_app.manage(app);
+
+            let open = MenuItem::with_id(tauri_app, "open", "Ouvrir rednet", true, None::<&str>)?;
+            let quit = MenuItem::with_id(tauri_app, "quit", "Quitter", true, None::<&str>)?;
+            let menu = Menu::with_items(tauri_app, &[&open, &quit])?;
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("rednet")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                });
+            if let Some(icon) = tauri_app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(tauri_app)?;
+            if std::env::args().any(|a| a == "--hidden")
+                && let Some(window) = tauri_app.get_webview_window("main")
+            {
+                let _ = window.hide();
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the window keeps rednet running in the tray.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .run(tauri::generate_context!())
+        .unwrap_or_else(|e| eprintln!("rednet desktop failed: {e}"));
+}

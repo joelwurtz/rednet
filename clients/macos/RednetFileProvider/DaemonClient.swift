@@ -41,12 +41,12 @@ struct DaemonClient {
 
         var line = try JSONSerialization.data(withJSONObject: body)
         line.append(0x0A)
-        _ = line.withUnsafeBytes { write(fd, $0.baseAddress, line.count) }
+        _ = line.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, line.count) }
 
         var reply = Data()
         var buffer = [UInt8](repeating: 0, count: 65536)
         while !reply.contains(0x0A) {
-            let n = read(fd, &buffer, buffer.count)
+            let n = Darwin.read(fd, &buffer, buffer.count)
             if n <= 0 { break }
             reply.append(buffer, count: n)
         }

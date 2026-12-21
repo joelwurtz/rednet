@@ -1,0 +1,43 @@
+[package]
+name = "rednet-desktop"
+description = "rednet desktop app: set up, configure and monitor rednet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+rednet-client = { path = "../../../crates/rednet-client" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(windows)'.dependencies]
+rednet-cloudfiles = { path = "../../../crates/rednet-cloudfiles" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2-file-provider = "0.3"
+objc2-foundation = "0.3"
+
+# Its own workspace: the app pulls GUI toolkits the rest does not need.
+[workspace]
+
+[lints.rust]
+# Denied, not forbidden: the macOS File Provider registration (Objective-C)
+# alone allows it.
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

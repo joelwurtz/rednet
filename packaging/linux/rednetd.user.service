@@ -1,0 +1,14 @@
+# rednet daemon for a desktop user (installed by the .deb/.rpm packages).
+# Enable with: systemctl --user enable --now rednetd
+# To keep it running when logged out: loginctl enable-linger $USER
+[Unit]
+Description=rednet storage node
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/rednetd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

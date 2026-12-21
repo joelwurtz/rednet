@@ -1,3 +1,5 @@
 Rednet.xcodeproj/
+.derived/
+build/
 */Info.plist
 */*.entitlements

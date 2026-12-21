@@ -7,7 +7,7 @@ Le disque virtuel macOS s'appuie sur l'API **File Provider** (celle d'iCloud Dri
 ## Architecture
 
 - `rednetd` tourne en agent launchd (`org.rednet.rednetd.plist`) avec son répertoire de données dans le **conteneur de groupe d'apps** : l'extension, sandboxée, peut ainsi joindre son socket de contrôle.
-- `RednetApp/` : app hôte. Elle enregistre le domaine File Provider et demande à Finder de rafraîchir régulièrement (les changements venant des autres appareils arrivent par le démon).
+- L'app hôte est l'app de bureau Tauri (`apps/desktop`) : elle démarre `rednetd` dans le conteneur de groupe et enregistre le domaine File Provider. L'extension est embarquée dans son bundle (`Contents/PlugIns`).
 - `RednetFileProvider/` : extension `NSFileProviderReplicatedExtension`. Les identifiants d'éléments sont les chemins de l'arborescence ; chaque opération Finder est transmise au démon.
 
 ## Construire

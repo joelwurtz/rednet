@@ -1,0 +1,83 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "rednet",
+  "version": "0.1.0",
+  "identifier": "org.rednet.desktop",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "rednet",
+        "width": 960,
+        "height": 700,
+        "minWidth": 720,
+        "minHeight": 520
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self'; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis",
+      "dmg",
+      "app",
+      "deb",
+      "rpm",
+      "appimage"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/rednetd",
+      "binaries/rednet"
+    ],
+    "shortDescription": "Stockage chiffré partagé entre proches",
+    "longDescription": "rednet partage l'espace disque de vos machines avec votre famille ou vos amis : vos fichiers sont chiffrés chez vous et répartis chez les autres, qui ne peuvent pas les lire.",
+    "category": "Utility",
+    "licenseFile": "../../../LICENSE",
+    "windows": {
+      "nsis": {
+        "installerHooks": "../../../packaging/windows/installer-hooks.nsh",
+        "installMode": "perMachine"
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "fuse3"
+        ],
+        "files": {
+          "/usr/lib/systemd/user/rednetd.service": "../../../packaging/linux/rednetd.user.service"
+        }
+      },
+      "rpm": {
+        "depends": [
+          "fuse3"
+        ],
+        "files": {
+          "/usr/lib/systemd/user/rednetd.service": "../../../packaging/linux/rednetd.user.service"
+        }
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "entitlements": "../../../packaging/macos/Rednet.entitlements",
+      "files": {
+        "PlugIns/RednetFileProvider.appex": "../../../clients/macos/build/RednetFileProvider.appex"
+      }
+    }
+  },
+  "plugins": {}
+}

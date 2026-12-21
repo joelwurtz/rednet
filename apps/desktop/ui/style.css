@@ -1,0 +1,31 @@
+:root { --bg: #f6f7f9; --card: #fff; --text: #1c2330; --muted: #667085; --accent: #c0392b; --line: #e4e7ec; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #14171c; --card: #1d2128; --text: #e7eaf0; --muted: #98a2b3; --line: #2c323c; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; display: flex; min-height: 100vh; font: 14px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+nav { width: 190px; padding: 16px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; }
+nav h1 { color: var(--accent); font-size: 22px; margin: 0 0 16px; }
+nav button { text-align: left; background: none; border: 0; padding: 8px 10px; border-radius: 6px; color: var(--text); cursor: pointer; }
+nav button.active, nav button:hover { background: var(--card); }
+main { flex: 1; padding: 24px 32px; overflow: auto; }
+h2 { margin-top: 0; }
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 16px 0; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; }
+.card span, .card small { color: var(--muted); }
+.card strong { font-size: 20px; }
+table { width: 100%; border-collapse: collapse; background: var(--card); border-radius: 8px; margin-bottom: 16px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 500; }
+form { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-bottom: 20px; }
+label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); }
+label:has(input[type=checkbox]) { flex-direction: row; align-items: center; color: var(--text); }
+input { padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: var(--text); min-width: 180px; }
+input[type=checkbox] { min-width: 0; }
+button { padding: 8px 14px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; cursor: pointer; }
+td button { padding: 4px 10px; }
+pre { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px; white-space: pre-wrap; word-break: break-all; }
+.secret { border: 2px solid var(--accent); border-radius: 10px; padding: 12px 16px; }
+.warning { color: #b54708; }
+#banner { padding: 10px 14px; border-radius: 8px; background: #fef3f2; color: #b42318; }
+#banner.ok { background: #ecfdf3; color: #067647; }

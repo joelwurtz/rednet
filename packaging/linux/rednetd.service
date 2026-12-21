@@ -1,0 +1,23 @@
+# rednet daemon for a headless server or NAS (installed by scripts/install.sh).
+# Drive it as the rednet user: sudo -u rednet REDNET_DIR=/var/lib/rednet rednet status
+[Unit]
+Description=rednet storage node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rednet
+Group=rednet
+Environment=REDNET_DIR=/var/lib/rednet
+ExecStart=/usr/local/bin/rednetd --dir /var/lib/rednet
+StateDirectory=rednet
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
