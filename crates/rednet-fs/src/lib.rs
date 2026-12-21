@@ -121,6 +121,61 @@ pub trait Backend: Send + Sync {
     fn release(&self, chunk: &ChunkRef) -> impl Future<Output = ()> + Send;
 }
 
+/// File operations of a tree, whether it lives in this process ([`Fs`]) or
+/// behind the daemon's control channel (`rednet-client`). The virtual-disk
+/// adapters (Cloud Files, File Provider) work on any [`Tree`].
+pub trait Tree: Send + Sync {
+    /// Metadata of `path`.
+    fn stat(&self, path: &str) -> impl Future<Output = Result<Stat, FsError>> + Send;
+    /// Entries of the directory at `path`.
+    fn read_dir(&self, path: &str) -> impl Future<Output = Result<Vec<Stat>, FsError>> + Send;
+    /// `len` bytes at `offset`.
+    fn read_at(
+        &self,
+        path: &str,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<Vec<u8>, FsError>> + Send;
+    /// Writes a new version.
+    fn write(&self, path: &str, data: Vec<u8>) -> impl Future<Output = Result<(), FsError>> + Send;
+    /// Creates a directory.
+    fn mkdir(&self, path: &str) -> impl Future<Output = Result<(), FsError>> + Send;
+    /// Removes a file or empty directory.
+    fn remove(&self, path: &str) -> impl Future<Output = Result<(), FsError>> + Send;
+    /// Moves or renames.
+    fn rename(&self, from: &str, to: &str) -> impl Future<Output = Result<(), FsError>> + Send;
+}
+
+impl<B: Backend> Tree for Fs<B> {
+    async fn stat(&self, path: &str) -> Result<Stat, FsError> {
+        Fs::stat(self, path).await
+    }
+
+    async fn read_dir(&self, path: &str) -> Result<Vec<Stat>, FsError> {
+        Fs::read_dir(self, path).await
+    }
+
+    async fn read_at(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>, FsError> {
+        Fs::read_at(self, path, offset, len).await
+    }
+
+    async fn write(&self, path: &str, data: Vec<u8>) -> Result<(), FsError> {
+        Fs::write(self, path, &data).await
+    }
+
+    async fn mkdir(&self, path: &str) -> Result<(), FsError> {
+        Fs::mkdir(self, path).await
+    }
+
+    async fn remove(&self, path: &str) -> Result<(), FsError> {
+        Fs::remove(self, path).await
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> Result<(), FsError> {
+        Fs::rename(self, from, to).await
+    }
+}
+
 /// Kind of a directory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

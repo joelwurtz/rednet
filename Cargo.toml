@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 bao = "0.13"
+base64 = "0.22"
 bip39 = "3.0"
 blahaj = "0.7"
 crypto_box = { version = "0.9", features = ["seal"] }

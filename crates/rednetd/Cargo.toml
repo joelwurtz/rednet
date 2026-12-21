@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 clap.workspace = true
@@ -33,8 +34,10 @@ rednet-fuse = { path = "../rednet-fuse" }
 
 [target.'cfg(windows)'.dependencies]
 rednet-cloudfiles = { path = "../rednet-cloudfiles" }
+rednet-winsvc = { path = "../rednet-winsvc" }
 
 [dev-dependencies]
+rednet-client = { path = "../rednet-client" }
 tempfile = "3"
 
 [lints]

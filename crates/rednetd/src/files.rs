@@ -40,6 +40,17 @@ pub async fn handle(fs: &Fs<DaemonBackend>, request: Request) -> anyhow::Result<
                 "mtime": e.mtime,
             }))
         }
+        Request::ReadAt { path, offset, len } => {
+            use base64::Engine;
+            let data = fs.read_at(&path, offset, len).await?;
+            Ok(json!({ "data": base64::engine::general_purpose::STANDARD.encode(data) }))
+        }
+        Request::WriteBytes { path, data } => {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+            fs.write(&path, &bytes).await?;
+            Ok(json!({ "bytes": bytes.len() }))
+        }
         Request::Mkdir { path } => {
             fs.mkdir(&path).await?;
             Ok(Value::Null)

@@ -544,3 +544,68 @@ async fn members_share_folders_and_the_public_space() {
         Some(alice_mnemonic.as_str())
     );
 }
+
+/// The session agent (virtual disk, desktop app) drives the daemon through
+/// its control channel with the same `Tree` operations as a local tree.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_control_channel_exposes_the_tree() {
+    use rednet_fs::Tree;
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let d = daemon(dir.path()).await;
+    ok(
+        &d,
+        Request::Create {
+            registry: "solo".into(),
+            user: "Me".into(),
+            device: "NAS".into(),
+        },
+    )
+    .await;
+    ok(
+        &d,
+        Request::RegisterNode {
+            domain: "home".into(),
+            capacity_bytes: 1 << 30,
+        },
+    )
+    .await;
+    let socket = dir.path().join("rednetd.sock");
+    tokio::spawn({
+        let (d, socket) = (d.clone(), socket.clone());
+        async move { rednetd::control::serve(d, &socket).await }
+    });
+    let client = rednet_client::Client::new(dir.path());
+    eventually("control socket", async || {
+        client
+            .request(serde_json::json!({ "cmd": "status" }))
+            .await
+            .is_ok()
+    })
+    .await;
+
+    client.mkdir("/Docs").await.expect("mkdir");
+    client
+        .write("/Docs/a.bin", vec![7; 300_000])
+        .await
+        .expect("write");
+
+    assert_eq!(
+        client.read_at("/Docs/a.bin", 1000, 10).await.expect("read"),
+        vec![7; 10]
+    );
+    assert_eq!(
+        client.stat("/Docs/a.bin").await.expect("stat").size,
+        300_000
+    );
+    assert_eq!(client.read_dir("/Docs").await.expect("ls").len(), 1);
+    client
+        .rename("/Docs/a.bin", "/Docs/b.bin")
+        .await
+        .expect("mv");
+    assert_eq!(
+        client.stat("/Docs/a.bin").await,
+        Err(rednet_fs::FsError::NotFound)
+    );
+}
