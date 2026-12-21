@@ -14,7 +14,13 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
 
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         guard let path else {
-            observer.finishEnumerating(upTo: nil)
+            // The working set is the whole tree: Finder learns every item.
+            do {
+                observer.didEnumerate(try WorkingSet.shared.everything(client))
+                observer.finishEnumerating(upTo: nil)
+            } catch {
+                observer.finishEnumeratingWithError(providerError(error))
+            }
             return
         }
         do {

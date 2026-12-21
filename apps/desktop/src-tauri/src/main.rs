@@ -104,8 +104,8 @@ mod file_provider {
     use objc2::AllocAnyThread;
     use objc2::rc::Retained;
     use objc2_file_provider::{
-        NSFileProviderDomain, NSFileProviderManager,
-        NSFileProviderWorkingSetContainerItemIdentifier,
+        NSFileProviderDomain, NSFileProviderErrorCode, NSFileProviderErrorDomain,
+        NSFileProviderManager, NSFileProviderWorkingSetContainerItemIdentifier,
     };
     use objc2_foundation::{NSError, NSString};
 
@@ -126,8 +126,9 @@ mod file_provider {
     }
 
     /// Registers the domain, then keeps Finder up to date with changes made
-    /// on other devices: the extension reports them when signalled.
-    pub fn register() {
+    /// on other devices (the extension reports them when signalled), and
+    /// lets Finder retry what failed while the daemon was unreachable.
+    pub fn register(client: rednet_client::Client) {
         let done = RcBlock::new(|error: *mut NSError| {
             if !error.is_null() {
                 eprintln!("File Provider domain not registered");
@@ -136,26 +137,61 @@ mod file_provider {
         // SAFETY: plain Objective-C call with a valid domain; the completion
         // block is retained by the framework.
         unsafe { NSFileProviderManager::addDomain_completionHandler(&domain(), &done) };
-        std::thread::spawn(|| {
+        std::thread::spawn(move || {
+            // Errors from a previous session are resolved as soon as the
+            // daemon answers.
+            let mut was_down = true;
             loop {
                 std::thread::sleep(CHANGES_EVERY);
-                signal_changes();
+                let client = client.clone();
+                let up = tauri::async_runtime::block_on(async move {
+                    client
+                        .request(serde_json::json!({ "cmd": "status" }))
+                        .await
+                        .is_ok()
+                });
+                if up && was_down {
+                    signal_reachable();
+                }
+                was_down = !up;
+                if up {
+                    signal_changes();
+                }
             }
         });
     }
 
+    fn manager() -> Option<Retained<NSFileProviderManager>> {
+        // SAFETY: plain Objective-C call with a valid domain.
+        unsafe { NSFileProviderManager::managerForDomain(&domain()) }
+    }
+
+    /// Finder holds back items that failed with "server unreachable" until
+    /// told the daemon is back.
+    fn signal_reachable() {
+        let Some(manager) = manager() else { return };
+        let done = RcBlock::new(|_: *mut NSError| {});
+        // SAFETY: the error domain is a framework constant; the block is
+        // retained by the framework.
+        unsafe {
+            let error = NSError::new(
+                NSFileProviderErrorCode::ServerUnreachable.0,
+                NSFileProviderErrorDomain,
+            );
+            manager.signalErrorResolved_completionHandler(&error, &done);
+        }
+    }
+
     fn signal_changes() {
         let done = RcBlock::new(|_: *mut NSError| {});
-        // SAFETY: the manager is obtained for a valid domain; the working set
-        // identifier is a framework constant; the block is retained by the
-        // framework.
+        let Some(manager) = manager() else { return };
+        // SAFETY: the working set identifier is a framework constant; the
+        // block is retained by the framework.
         unsafe {
-            if let Some(manager) = NSFileProviderManager::managerForDomain(&domain()) {
-                manager.signalEnumeratorForContainerItemIdentifier_completionHandler(
-                    NSFileProviderWorkingSetContainerItemIdentifier,
-                    &done,
-                );
-            }
+            manager.signalEnumeratorForContainerItemIdentifier_completionHandler(
+                NSFileProviderWorkingSetContainerItemIdentifier,
+                &done,
+            );
         }
     }
 }
@@ -276,7 +312,7 @@ fn main() {
             let client = rednet_client::Client::new(&daemon_dir());
             ensure_daemon(&client);
             #[cfg(target_os = "macos")]
-            file_provider::register();
+            file_provider::register(client.clone());
             let app = App {
                 client,
                 settings_file,
