@@ -5,8 +5,9 @@ set -eu
 cd "$(dirname "$0")"
 command -v xcodegen >/dev/null || brew install xcodegen
 xcodegen generate
+# Both architectures: the same extension serves Apple Silicon and Intel apps.
 xcodebuild -project Rednet.xcodeproj -scheme RednetFileProvider -configuration Release \
-  -derivedDataPath .derived ${SIGN:-CODE_SIGNING_ALLOWED=NO} build
+  -derivedDataPath .derived ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO ${SIGN:-CODE_SIGNING_ALLOWED=NO} build
 rm -rf build && mkdir -p build
 cp -R .derived/Build/Products/Release/RednetFileProvider.appex build/
 echo "extension ready: clients/macos/build/RednetFileProvider.appex"
