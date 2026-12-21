@@ -3175,6 +3175,7 @@ name = "rednet-desktop"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "objc2",
  "objc2-file-provider",
  "objc2-foundation",
  "rednet-client",

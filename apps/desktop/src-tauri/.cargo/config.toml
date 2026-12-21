@@ -1,0 +1,8 @@
+# Tauri links the Visual C++ runtime statically itself and keeps the
+# Universal CRT dynamic (part of Windows 10+): undo the repository-wide
+# `crt-static` for the app.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=-crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=-crt-static"]
