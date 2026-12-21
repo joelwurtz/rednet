@@ -311,6 +311,15 @@ impl App {
 
     #[cfg(windows)]
     fn mount(&self, path: &str) -> Result<(), String> {
+        // Already connected there (e.g. remounted at start): nothing to do.
+        let current = self.settings.lock().ok().and_then(|s| s.mountpoint.clone());
+        if current.as_deref() == Some(path) && self.mounted.lock().is_ok_and(|m| m.is_some()) {
+            return Ok(());
+        }
+        // Moving the disk: disconnect the old sync root first.
+        if let Ok(mut slot) = self.mounted.lock() {
+            *slot = None;
+        }
         let tree = std::sync::Arc::new(self.client.clone());
         let mount = rednet_cloudfiles::mount(
             tree,

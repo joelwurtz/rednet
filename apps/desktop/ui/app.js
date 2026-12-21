@@ -103,6 +103,8 @@ function modal(title, body, buttons = [{ label: "Fermer" }]) {
 }
 
 const lastModal = () => $("#modal-root").lastElementChild;
+const closeModals = () => { for (const m of [...$("#modal-root").children]) m.closeWith?.(undefined); };
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") lastModal()?.closeWith?.(undefined); });
 const formValues = (root) => Object.fromEntries($$("[name]", root).map((i) => [i.name, i.type === "checkbox" ? i.checked : i.value]));
 
 function confirmDialog(title, text, label = "Confirmer", kind = "primary") {
@@ -959,6 +961,7 @@ async function openAsked({ page: asked, path }) {
   if (!registry()) return;
   const win = T.window?.getCurrentWindow?.();
   if (win) { await win.unminimize().catch(() => {}); await win.show().catch(() => {}); await win.setFocus().catch(() => {}); }
+  closeModals();
   const dialogs = { share: shareDialog, versions: versionsDialog, history: historyDialog };
   if (dialogs[asked]) {
     filesDir = path ? parent(path) : "/";
@@ -1096,6 +1099,10 @@ async function wDrive(body) {
       <ol><li>Cliquez sur « Ouvrir les Réglages Système ».</li><li>Dans « Fournisseurs de fichiers », activez <strong>rednet</strong>.</li><li>Si macOS demande si rednet peut accéder aux données d'autres apps, répondez « Autoriser ».</li></ol>
       <div class="wizard-nav"><button id="w-settings">Ouvrir les Réglages Système</button><button class="primary" id="w-next">Continuer</button></div>`;
     $("#w-settings").onclick = () => T.opener.openUrl("x-apple.systempreferences:com.apple.LoginItems-Settings.extension");
+  } else if (drive.mounted) {
+    body.innerHTML = `<h1>Vos fichiers sur cet ordinateur</h1>
+      <p>Votre disque rednet est actif : vos fichiers sont dans <strong>${esc(drive.mounted)}</strong>${drive.platform === "windows" ? ", et « rednet » apparaît dans le volet de gauche de l'Explorateur" : ""}.</p>
+      <div class="wizard-nav"><span></span><button class="primary" id="w-next">Continuer</button></div>`;
   } else {
     body.innerHTML = `<h1>Vos fichiers sur cet ordinateur</h1>
       <p>Vos fichiers rednet apparaissent comme un dossier normal. Ils ne sont téléchargés que quand vous les ouvrez${drive.platform === "windows" ? " ; l'Explorateur affiche « rednet » dans le volet de gauche" : ""}.</p>
