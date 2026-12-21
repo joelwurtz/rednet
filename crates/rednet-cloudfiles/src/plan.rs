@@ -58,6 +58,29 @@ pub enum PinAction {
     PinLocal(String, bool),
 }
 
+/// rednet's offline paths to remember for the next pass of [`pins`]: a
+/// change about a path not yet present here stays pending until it is.
+#[must_use]
+pub fn remembered(
+    local: &[Local],
+    offline: &BTreeSet<String>,
+    before: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let present: BTreeSet<String> = local.iter().map(|l| format!("/{}", l.path)).collect();
+    offline
+        .symmetric_difference(before)
+        .filter(|p| !present.contains(*p))
+        .fold(offline.clone(), |mut kept, pending| {
+            // Keep the old state of a pending path so it still reads as changed.
+            if before.contains(pending) {
+                kept.insert(pending.clone());
+            } else {
+                kept.remove(pending);
+            }
+            kept
+        })
+}
+
 /// Reconciles Explorer's pins with rednet's offline paths. `offline` is
 /// rednet's list now and `before` at the previous pass: paths that changed
 /// on rednet's side win, otherwise Explorer's explicit choices do.
@@ -307,6 +330,26 @@ mod tests {
                 PinAction::PinLocal("b.txt".into(), false),
             ]
         );
+    }
+
+    #[test]
+    fn a_folder_kept_offline_before_it_appears_here_is_pinned_once_it_does() {
+        let offline = set(&["/Albums"]);
+
+        // First pass: the placeholder does not exist yet.
+        let before = remembered(&[], &offline, &set(&[]));
+        assert!(pins(&[], &offline, &before).is_empty());
+
+        // Next pass: it exists, unpinned; the app's choice still applies.
+        let local = [Local {
+            kind: Kind::Dir,
+            ..pinned("Albums", None)
+        }];
+        assert_eq!(
+            pins(&local, &offline, &before),
+            [PinAction::PinLocal("Albums".into(), true)]
+        );
+        assert_eq!(remembered(&local, &offline, &before), offline);
     }
 
     #[test]

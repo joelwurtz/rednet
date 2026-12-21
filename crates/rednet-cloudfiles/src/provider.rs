@@ -28,7 +28,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::{GUID, PCWSTR};
 
-use crate::plan::{Action, Kind, Local, PinAction, Remote, pins, plan};
+use crate::plan::{Action, Kind, Local, PinAction, Remote, pins, plan, remembered};
 
 /// Identifies rednet as a sync provider.
 const PROVIDER_ID: GUID = GUID::from_u128(0x6f7e_9c3a_1d24_4e8b_9b0e_5a1c_2d3e_4f50);
@@ -647,7 +647,7 @@ fn sync_pins<T: Tree>(ctx: &Context<T>, local: &[Local]) {
             Err(e) => tracing::warn!(?action, error = %e, "offline choice not synchronised"),
         }
     }
-    *before = now;
+    *before = remembered(local, &now, &before);
 }
 
 /// String SID of the user running this process.
