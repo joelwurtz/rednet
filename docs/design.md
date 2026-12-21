@@ -243,7 +243,7 @@ Ordre : Linux → Windows → macOS. Mobile hors v1.
 
 ### 7.6 Durabilité des écritures
 
-- Avec le disque virtuel : à la fermeture d'un fichier, le contenu est écrit dans un **spool local** (fsync) puis envoyé en arrière-plan. La fermeture rend la main immédiatement, les lectures voient le nouveau contenu, et le spool est rejoué au montage suivant si le démon s'est arrêté avant la fin de l'envoi.
+- Avec le disque virtuel : à la fermeture d'un fichier, le contenu est écrit dans un **spool local** (fsync) puis envoyé en arrière-plan. La fermeture rend la main immédiatement, les lectures voient le nouveau contenu, et le spool est rejoué au montage suivant si le démon s'est arrêté avant la fin de l'envoi. Les envois d'un même fichier se font dans l'ordre et seul le contenu le plus récent est écrit : des sauvegardes très rapprochées peuvent ne donner qu'une version.
 
 - Écriture **immédiate en local**, envoi en arrière-plan.
 - Une nouvelle version est **épinglée dans le cache** tant que ses `n` fragments ne sont pas tous placés.

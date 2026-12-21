@@ -107,13 +107,15 @@ fn tree_behaves_like_a_regular_disk() {
         runtime.block_on(other.read("/notes.txt")).expect("read"),
         b"second version + appended"
     );
-    assert_eq!(
-        runtime
-            .block_on(other.versions("/notes.txt"))
-            .expect("versions")
-            .len(),
-        3
-    );
+    // Saves in quick succession may be coalesced; the latest is current.
+    let versions = runtime
+        .block_on(other.versions("/notes.txt"))
+        .expect("versions");
+    let current = versions
+        .iter()
+        .find(|v| v.current)
+        .expect("current version");
+    assert_eq!(current.file.size, b"second version + appended".len() as u64);
     assert!(
         std::fs::read_dir(spool.path())
             .expect("spool")

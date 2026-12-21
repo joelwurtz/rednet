@@ -94,6 +94,8 @@ pub struct FuseFs<B: Backend + 'static> {
     open: Mutex<BTreeMap<u64, OpenFile>>,
     /// Content closed but not yet uploaded, visible to readers.
     uploading: Arc<Mutex<BTreeMap<String, Arc<Vec<u8>>>>>,
+    /// Serializes the uploads of each file.
+    upload_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     next_fh: AtomicU64,
     uid: u32,
     gid: u32,
@@ -133,6 +135,7 @@ impl<B: Backend + 'static> FuseFs<B> {
             inodes: Mutex::new(Inodes::default()),
             open: Mutex::new(BTreeMap::new()),
             uploading: Arc::new(Mutex::new(BTreeMap::new())),
+            upload_locks: Mutex::new(BTreeMap::new()),
             next_fh: AtomicU64::new(1),
             uid,
             gid,
@@ -179,7 +182,23 @@ impl<B: Backend + 'static> FuseFs<B> {
             uploading.insert(path.clone(), data.clone());
         }
         let (fs, uploading) = (self.fs.clone(), self.uploading.clone());
+        let lock = self
+            .upload_locks
+            .lock()
+            .map(|mut l| l.entry(path.clone()).or_default().clone())
+            .unwrap_or_default();
         self.runtime.spawn(async move {
+            // One upload per file at a time, and only the latest content:
+            // an older save finishing after a newer one must not win.
+            let _turn = lock.lock().await;
+            let is_latest = |uploading: &Mutex<BTreeMap<String, Arc<Vec<u8>>>>| {
+                uploading
+                    .lock()
+                    .is_ok_and(|m| m.get(&path).is_some_and(|d| Arc::ptr_eq(d, &data)))
+            };
+            if !is_latest(&uploading) {
+                return; // superseded: the newer save is (or was) uploaded
+            }
             // Retry until durable: the spool keeps the data meanwhile.
             let mut delay = Duration::from_millis(500);
             loop {
@@ -192,11 +211,12 @@ impl<B: Backend + 'static> FuseFs<B> {
                     }
                 }
             }
-            let _ = std::fs::remove_file(&spool);
             if let Ok(mut map) = uploading.lock()
                 && map.get(&path).is_some_and(|d| Arc::ptr_eq(d, &data))
             {
+                // Still the latest: nothing newer waits in the spool.
                 map.remove(&path);
+                let _ = std::fs::remove_file(&spool);
             }
         });
     }
