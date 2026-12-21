@@ -345,5 +345,149 @@ async fn two_devices_of_one_user_share_their_tree() {
 
     // Another member has their own, separate tree.
     let theirs = ok(&daemons[1], Request::Ls { path: "/".into() }).await;
-    assert_eq!(theirs.as_array().map(Vec::len), Some(0));
+    let own: Vec<&Value> = theirs.as_array().expect("entries").iter().filter(|e| e["name"] != "Espace public").collect();
+    assert!(own.is_empty(), "{own:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn members_share_folders_and_the_public_space() {
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().expect("tmp")).collect();
+    let mut daemons = Vec::new();
+    for dir in &dirs {
+        daemons.push(daemon(dir.path()).await);
+    }
+    ok(
+        &daemons[0],
+        Request::Create {
+            registry: "r".into(),
+            user: "Alice".into(),
+            device: "NAS".into(),
+        },
+    )
+    .await;
+    ok(
+        &daemons[0],
+        Request::RegisterNode {
+            domain: "a".into(),
+            capacity_bytes: 1 << 30,
+        },
+    )
+    .await;
+    let mut users = Vec::new();
+    for (i, d) in daemons.iter().enumerate().skip(1) {
+        let invite = ok(
+            &daemons[0],
+            Request::Invite {
+                admin: false,
+                confirm: false,
+                valid_hours: 1,
+            },
+        )
+        .await;
+        let joined = ok(
+            d,
+            Request::Join {
+                link: invite["link"].as_str().expect("link").into(),
+                user: format!("Member{i}"),
+                device: "PC".into(),
+            },
+        )
+        .await;
+        users.push(joined["user"].as_str().expect("user").to_owned());
+        eventually("joined", async || members(d).await == i + 1).await;
+        ok(
+            d,
+            Request::RegisterNode {
+                domain: format!("d{i}"),
+                capacity_bytes: 1 << 30,
+            },
+        )
+        .await;
+    }
+    for d in &daemons {
+        eventually("storage nodes known", async || storage_nodes(d).await == 3).await;
+    }
+
+    // Alice shares a folder with Member1.
+    let source = dirs[0].path().join("menu.txt");
+    std::fs::write(&source, b"raclette").expect("write");
+    eventually("mkdir", async || {
+        daemons[0]
+            .request(Request::Mkdir {
+                path: "/Famille".into(),
+            })
+            .await
+            .is_ok()
+    })
+    .await;
+    let write = Request::Write {
+        path: "/Famille/menu.txt".into(),
+        source: source.display().to_string(),
+    };
+    eventually("write", async || {
+        daemons[0].request(write.clone()).await.is_ok()
+    })
+    .await;
+    ok(
+        &daemons[0],
+        Request::Share {
+            path: "/Famille".into(),
+            to: users[0].clone(),
+            write: false,
+            expires_hours: None,
+        },
+    )
+    .await;
+
+    let shared = "/Partagés avec moi/Alice - Famille/menu.txt".to_owned();
+    let dest = dirs[1].path().join("menu.txt");
+    let read = Request::Read {
+        path: shared,
+        dest: dest.display().to_string(),
+    };
+    eventually("share received", async || {
+        daemons[1].request(read.clone()).await.is_ok()
+    })
+    .await;
+    assert_eq!(std::fs::read(&dest).expect("read"), b"raclette");
+    // Member2 did not receive it.
+    assert!(daemons[2].request(read.clone()).await.is_err());
+
+    // The admin hands the public space to everyone.
+    let note = dirs[2].path().join("note.txt");
+    std::fs::write(&note, b"bonjour a tous").expect("write");
+    let public_write = Request::Write {
+        path: "/Espace public/note.txt".into(),
+        source: note.display().to_string(),
+    };
+    eventually("public space received", async || {
+        daemons[2].request(public_write.clone()).await.is_ok()
+    })
+    .await;
+    let back = dirs[1].path().join("note.txt");
+    let public_read = Request::Read {
+        path: "/Espace public/note.txt".into(),
+        dest: back.display().to_string(),
+    };
+    eventually("public file visible", async || {
+        daemons[1].request(public_read.clone()).await.is_ok()
+    })
+    .await;
+    assert_eq!(std::fs::read(&back).expect("read"), b"bonjour a tous");
+
+    // The share appears in Alice's audit log of the folder.
+    let history = ok(
+        &daemons[0],
+        Request::History {
+            path: "/Famille".into(),
+        },
+    )
+    .await;
+    assert!(
+        history
+            .as_array()
+            .expect("lines")
+            .iter()
+            .any(|l| l["what"] == "partagé avec Member1 (lecture)")
+    );
 }

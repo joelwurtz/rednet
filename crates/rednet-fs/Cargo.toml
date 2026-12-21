@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 blake3.workspace = true
 chacha20poly1305.workspace = true
+crypto_box.workspace = true
 postcard.workspace = true
 rednet-core = { path = "../rednet-core" }
 rednet-registry = { path = "../rednet-registry" }
@@ -18,6 +19,7 @@ thiserror.workspace = true
 
 
 [dev-dependencies]
+rednet-registry = { path = "../rednet-registry" }
 tempfile = "3"
 tokio.workspace = true
 

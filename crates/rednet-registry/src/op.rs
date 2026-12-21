@@ -198,6 +198,12 @@ pub enum Body {
         /// The `Delegate` operation.
         delegation: OpHash,
     },
+    /// A message sealed to one member (share invitations). Only its
+    /// recipient can open it; others only learn that a message exists.
+    Mail {
+        /// Content sealed to the recipient's exchange key.
+        sealed: Vec<u8>,
+    },
     /// Stores the author's social-recovery shares.
     SetRecovery {
         /// Shares needed to recover.

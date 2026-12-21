@@ -26,7 +26,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::backend::{DaemonBackend, Internal};
 use crate::disk::DiskStore;
 use rednet_fs::dir::{ChunkRef, DirCap};
-use rednet_fs::{Fs, FsError, Owner};
+use rednet_fs::share::Grant;
+use rednet_fs::{Charge, Fs, FsError, Members, Owner};
 use rednet_node::codec::{decode_located, encode_located};
 use std::sync::Arc;
 
@@ -252,6 +253,29 @@ pub enum Request {
     },
     /// Unmounts the tree.
     Unmount,
+    /// Shares a file or folder of your tree with a member.
+    Share {
+        /// Path in your tree.
+        path: String,
+        /// Member (hex user id).
+        to: String,
+        /// Allow writing (charged to your quota).
+        write: bool,
+        /// Validity in hours (none: until revoked).
+        expires_hours: Option<u32>,
+    },
+    /// Revokes a share (the folder gets new keys).
+    Unshare {
+        /// Share identifier (see `shares`).
+        id: String,
+    },
+    /// Shares you granted and shares you received.
+    Shares,
+    /// Audit log of a folder or file of your tree.
+    History {
+        /// Path.
+        path: String,
+    },
     /// Stores a file of at most 64 MiB as one object; returns its reference.
     PutFile {
         /// File to read.
@@ -277,12 +301,10 @@ struct Identity {
     chunking: [u8; 32],
     dedup: [u8; 32],
     exchange: [u8; 32],
-}
-
-impl Identity {
-    fn device_public(&self) -> [u8; 32] {
-        DeviceKey::from_bytes(self.device).id().0
-    }
+    /// Capability of the registry's public space (admins hand it out).
+    public: Option<Vec<u8>>,
+    /// Members this device already sent the public space to.
+    public_sent: Vec<[u8; 32]>,
 }
 
 impl Drop for Identity {
@@ -366,6 +388,8 @@ impl Daemon {
             record_puts: BTreeMap::new(),
             record_gets: BTreeMap::new(),
             last_gc: now_ms(),
+            grants: BTreeMap::new(),
+            mails_seen: 0,
         };
         actor.peers.insert(node_id, address.clone());
         actor.refresh();
@@ -416,6 +440,8 @@ fn load_identity(dir: &Path) -> anyhow::Result<Identity> {
         chunking: [0; 32],
         dedup: [0; 32],
         exchange: [0; 32],
+        public: None,
+        public_sent: Vec::new(),
     };
     save_identity(dir, &identity)?;
     Ok(identity)
@@ -462,6 +488,26 @@ fn hex32(s: &str) -> anyhow::Result<[u8; 32]> {
         .map_err(|_| anyhow!("expected 32 bytes of hex"))
 }
 
+/// Name of the grant carrying the registry's public space.
+const PUBLIC_GRANT: &str = "\u{0}public";
+
+/// Revokes a share and sends the new keys (and the revocation notice).
+async fn revoke_and_notify(
+    fs: &Fs<DaemonBackend>,
+    internal: &mpsc::Sender<Internal>,
+    id: [u8; 16],
+    me: &str,
+) -> anyhow::Result<()> {
+    for (share, grant) in fs.revoke(id, me).await? {
+        let sealed = grant.seal(rednet_registry::identity::ExchangeKey(share.to_exchange))?;
+        internal
+            .send(Internal::SendMail { sealed })
+            .await
+            .map_err(|_| anyhow!("daemon stopped"))?;
+    }
+    Ok(())
+}
+
 /// Where to send the answer to a request.
 type Reply = oneshot::Sender<Result<Value, String>>;
 
@@ -499,6 +545,10 @@ struct Actor {
     record_puts: Waiters<()>,
     record_gets: Waiters<Vec<rednet_core::record::Record>>,
     last_gc: u64,
+    /// Shares received, by identifier (the latest message wins).
+    grants: BTreeMap<[u8; 16], Grant>,
+    /// Registry messages already examined.
+    mails_seen: usize,
 }
 
 impl Actor {
@@ -529,6 +579,13 @@ impl Actor {
             self.dispatch();
             self.persist();
         }
+    }
+
+    fn my_name(&self) -> String {
+        self.state()
+            .zip(self.user())
+            .and_then(|(s, u)| s.members.get(&u).map(|m| m.profile.name.clone()))
+            .unwrap_or_default()
     }
 
     fn device(&self) -> DeviceKey {
@@ -612,6 +669,87 @@ impl Actor {
                 self.node.purge_quota(QuotaId(user.0));
             }
         }
+        self.refresh_files(&state);
+    }
+
+    /// Opens new registry messages addressed to us, hands out the public
+    /// space (admins), and updates the file system's view of the registry.
+    fn refresh_files(&mut self, state: &State) {
+        let Some(user) = self.identity.user else {
+            return;
+        };
+        let mut changed = false;
+        for mail in state.mails.iter().skip(self.mails_seen) {
+            let Some(grant) = Grant::open(&self.identity.exchange, &mail.sealed) else {
+                continue;
+            };
+            if grant.name == PUBLIC_GRANT {
+                if self.identity.public.is_none() {
+                    self.identity.public = postcard::to_stdvec(&grant.cap).ok();
+                    let _ = save_identity(&self.dir, &self.identity);
+                }
+                continue;
+            }
+            self.grants.insert(grant.id, grant);
+            changed = true;
+        }
+        self.mails_seen = state.mails.len();
+        // Admins give the public space to members who lack it.
+        if state.is_admin(UserId(user))
+            && let Some(public) = self.identity.public.clone()
+            && let Ok(cap) = postcard::from_bytes::<DirCap>(&public)
+        {
+            let missing: Vec<(UserId, rednet_registry::identity::ExchangeKey)> = state
+                .members
+                .iter()
+                .filter(|(u, m)| {
+                    u.0 != user && m.status.can_act() && !self.identity.public_sent.contains(&u.0)
+                })
+                .map(|(u, m)| (*u, m.profile.exchange))
+                .collect();
+            for (member, exchange) in missing {
+                let grant = Grant {
+                    id: rednet_registry::identity::random_bytes(),
+                    from: user,
+                    from_name: String::new(),
+                    name: PUBLIC_GRANT.to_owned(),
+                    cap: cap.clone(),
+                    kind: rednet_fs::share::SharedKind::Folder,
+                    expires: None,
+                    sponsor: None,
+                    revoked: false,
+                };
+                if let Ok(sealed) = grant.seal(exchange) {
+                    let _ = self.internal.try_send(Internal::SendMail { sealed });
+                    self.identity.public_sent.push(member.0);
+                }
+            }
+            let _ = save_identity(&self.dir, &self.identity);
+        }
+        let Ok(fs) = self.filesystem() else { return };
+        fs.set_members(Members {
+            devices: state
+                .members
+                .iter()
+                .flat_map(|(u, m)| m.devices.keys().map(move |d| (d.0, u.0)))
+                .collect(),
+            admins: state.admins().into_iter().map(|u| u.0).collect(),
+            names: state
+                .members
+                .iter()
+                .map(|(u, m)| (u.0, m.profile.name.clone()))
+                .collect(),
+        });
+        if changed || self.mails_seen == state.mails.len() {
+            fs.set_grants(self.grants.values().cloned().collect());
+        }
+        let public = self
+            .identity
+            .public
+            .as_deref()
+            .and_then(|b| postcard::from_bytes::<DirCap>(b).ok())
+            .map(|cap| (cap, state.params.public_space_max_bytes));
+        fs.set_public(public);
     }
 
     fn member_devices(&self) -> Vec<NodeId> {
@@ -654,9 +792,16 @@ impl Actor {
         {
             self.last_gc = now;
             let retention = u64::from(state.params.retention_default_days) * DAY;
+            let (internal, me) = (self.internal.clone(), self.my_name());
             tokio::spawn(async move {
                 if let Err(e) = fs.collect_garbage(retention).await {
                     tracing::warn!(error = %e, "garbage collection failed");
+                }
+                // Expired shares are revoked: the folder gets new keys.
+                for id in fs.expired_shares().await.unwrap_or_default() {
+                    if let Err(e) = revoke_and_notify(&fs, &internal, id, &me).await {
+                        tracing::warn!(error = %e, "expired share not revoked");
+                    }
                 }
             });
         }
@@ -931,7 +1076,7 @@ impl Actor {
             .user
             .ok_or_else(|| anyhow!("this device is not in a registry"))?;
         let owner = Owner {
-            device: self.identity.device_public(),
+            device_key: self.identity.device,
             user,
             dedup: self.identity.dedup,
             chunking: self.identity.chunking,
@@ -953,6 +1098,7 @@ impl Actor {
             Internal::PutChunk {
                 plaintext,
                 key,
+                charge,
                 reply,
             } => {
                 let result = (|| {
@@ -971,7 +1117,17 @@ impl Actor {
                     }
                     let uploading = self.chunk_puts.contains_key(&id);
                     if !uploading {
-                        self.node.put(manifest, fragments)?;
+                        match charge {
+                            Charge::Own => self.node.put(manifest, fragments)?,
+                            Charge::Sponsored { owner, token } => {
+                                self.node.put_for(
+                                    manifest,
+                                    fragments,
+                                    QuotaId(owner),
+                                    Some(token),
+                                )?;
+                            }
+                        }
                     }
                     Ok::<_, anyhow::Error>(Ok((id, len)))
                 })();
@@ -1025,6 +1181,11 @@ impl Actor {
                 }
             }
             Internal::Release { chunk } => self.node.release(Digest::from_bytes(chunk.object)),
+            Internal::SendMail { sealed } => {
+                if let Err(e) = self.append(Body::Mail { sealed }) {
+                    tracing::warn!(error = %e, "share message not published");
+                }
+            }
         }
     }
 
@@ -1043,6 +1204,117 @@ impl Actor {
             Request::Unmount => {
                 self.mounted = None;
                 let _ = reply.send(Ok(Value::Null));
+            }
+            Request::Share {
+                path,
+                to,
+                write,
+                expires_hours,
+            } => {
+                let prepared = (|| {
+                    let state = self.state().ok_or_else(|| anyhow!("not in a registry"))?;
+                    let to = UserId(hex32(&to)?);
+                    let member = state
+                        .members
+                        .get(&to)
+                        .ok_or_else(|| anyhow!("unknown member"))?;
+                    let me = self
+                        .user()
+                        .and_then(|u| state.members.get(&u))
+                        .map(|m| m.profile.name.clone())
+                        .unwrap_or_default();
+                    let recipient = rednet_fs::OutgoingRecipient {
+                        user: to.0,
+                        name: member.profile.name.clone(),
+                        exchange: member.profile.exchange.0,
+                    };
+                    Ok::<_, anyhow::Error>((recipient, me))
+                })();
+                let (recipient, me) = match prepared {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = reply.send(Err(format!("{e:#}")));
+                        return;
+                    }
+                };
+                let expires = expires_hours.map(|h| now_ms() + u64::from(h) * 3_600_000);
+                let internal = self.internal.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let grant = fs.share(&path, &recipient, write, expires, &me).await?;
+                        let sealed = grant
+                            .seal(rednet_registry::identity::ExchangeKey(recipient.exchange))?;
+                        internal
+                            .send(Internal::SendMail { sealed })
+                            .await
+                            .map_err(|_| anyhow!("daemon stopped"))?;
+                        Ok::<_, anyhow::Error>(json!({ "share": hex::encode(grant.id) }))
+                    }
+                    .await;
+                    let _ = reply.send(result.map_err(|e| format!("{e:#}")));
+                });
+            }
+            Request::Unshare { id } => {
+                let me = self.my_name();
+                let internal = self.internal.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let id: [u8; 16] = hex::decode(id.trim())?
+                            .try_into()
+                            .map_err(|_| anyhow!("invalid share id"))?;
+                        revoke_and_notify(&fs, &internal, id, &me).await?;
+                        Ok::<_, anyhow::Error>(Value::Null)
+                    }
+                    .await;
+                    let _ = reply.send(result.map_err(|e| format!("{e:#}")));
+                });
+            }
+            Request::Shares => {
+                let received: Vec<Value> = self
+                    .grants
+                    .values()
+                    .filter(|g| g.is_active(now_ms()))
+                    .map(|g| {
+                        json!({
+                            "share": hex::encode(g.id),
+                            "from": g.from_name,
+                            "name": g.name,
+                            "write": g.cap.can_write(),
+                            "expires": g.expires,
+                        })
+                    })
+                    .collect();
+                tokio::spawn(async move {
+                    let result = fs.outgoing().await.map(|out| {
+                        let granted: Vec<Value> = out
+                            .iter()
+                            .map(|s| {
+                                json!({
+                                    "share": hex::encode(s.id),
+                                    "path": s.path,
+                                    "to": s.to_name,
+                                    "write": s.write,
+                                    "expires": s.expires,
+                                })
+                            })
+                            .collect();
+                        json!({ "granted": granted, "received": received })
+                    });
+                    let _ = reply.send(result.map_err(|e| e.to_string()));
+                });
+            }
+            Request::History { path } => {
+                tokio::spawn(async move {
+                    let result = fs.history(&path).await.map(|lines| {
+                        Value::Array(
+                            lines
+                                .into_iter()
+                                .map(|l| json!({ "time": l.time, "by": l.author_name, "what": l.what }))
+                                .collect(),
+                        )
+                    });
+                    let _ = reply.send(result.map_err(|e| e.to_string()));
+                });
             }
             other => {
                 tokio::spawn(async move {
@@ -1086,7 +1358,11 @@ impl Actor {
             | Request::Offline { .. }
             | Request::CacheSize { .. }
             | Request::Mount { .. }
-            | Request::Unmount) => self.on_fs_request(request, reply),
+            | Request::Unmount
+            | Request::Share { .. }
+            | Request::Unshare { .. }
+            | Request::Shares
+            | Request::History { .. }) => self.on_fs_request(request, reply),
             Request::PutFile { path } => {
                 if let Err(e) = self.put_file(&path, reply) {
                     tracing::debug!(error = %e, "put failed");
@@ -1196,6 +1472,7 @@ impl Actor {
                     bail!("this device already belongs to a registry");
                 }
                 let master = MasterSecret::generate();
+                self.identity.public = postcard::to_stdvec(&DirCap::generate()).ok();
                 let op = genesis(
                     &registry,
                     &master,
@@ -1365,6 +1642,10 @@ impl Actor {
             | Request::CacheSize { .. }
             | Request::Mount { .. }
             | Request::Unmount
+            | Request::Share { .. }
+            | Request::Unshare { .. }
+            | Request::Shares
+            | Request::History { .. }
             | Request::PutFile { .. }
             | Request::GetFile { .. }
             | Request::Shutdown => {

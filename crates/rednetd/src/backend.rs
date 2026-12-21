@@ -4,7 +4,7 @@
 use rednet_core::object::{Digest, ObjectKey};
 use rednet_core::record::Record;
 use rednet_fs::dir::ChunkRef;
-use rednet_fs::{Backend, FsError};
+use rednet_fs::{Backend, Charge, FsError};
 use tokio::sync::{mpsc, oneshot};
 
 /// A file system request to the actor.
@@ -16,6 +16,8 @@ pub enum Internal {
         plaintext: Vec<u8>,
         /// Convergent key.
         key: ObjectKey,
+        /// Quota charged.
+        charge: Charge,
         /// Answer.
         reply: oneshot::Sender<Result<ChunkRef, FsError>>,
     },
@@ -44,6 +46,11 @@ pub enum Internal {
     Release {
         /// Chunk.
         chunk: ChunkRef,
+    },
+    /// Publish a sealed message in the registry (share grants).
+    SendMail {
+        /// Content sealed to its recipient.
+        sealed: Vec<u8>,
     },
 }
 
@@ -76,10 +83,16 @@ impl DaemonBackend {
 }
 
 impl Backend for DaemonBackend {
-    async fn put_chunk(&self, plaintext: Vec<u8>, key: ObjectKey) -> Result<ChunkRef, FsError> {
+    async fn put_chunk(
+        &self,
+        plaintext: Vec<u8>,
+        key: ObjectKey,
+        charge: Charge,
+    ) -> Result<ChunkRef, FsError> {
         self.ask(|reply| Internal::PutChunk {
             plaintext,
             key,
+            charge,
             reply,
         })
         .await

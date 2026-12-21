@@ -157,6 +157,19 @@ pub struct Recovery {
     pub shares: Vec<SealedShare>,
 }
 
+/// A sealed message published in the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mail {
+    /// Operation carrying it.
+    pub op: OpHash,
+    /// Sender.
+    pub from: UserId,
+    /// Time.
+    pub time: Time,
+    /// Content sealed to the recipient.
+    pub sealed: Vec<u8>,
+}
+
 /// The registry state at a point in time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
@@ -178,6 +191,8 @@ pub struct State {
     pub pending: BTreeMap<OpHash, PendingAction>,
     /// Social-recovery escrows.
     pub recovery: BTreeMap<UserId, Recovery>,
+    /// Sealed messages, oldest first.
+    pub mails: Vec<Mail>,
     /// Applied operations, in order.
     pub audit: Vec<AuditEntry>,
     /// Operations that were ignored, with the reason.
@@ -423,6 +438,7 @@ fn fold_once(
             delegations: BTreeMap::new(),
             pending: BTreeMap::new(),
             recovery: BTreeMap::new(),
+            mails: Vec::new(),
             audit: vec![AuditEntry {
                 op: *genesis,
                 time: times[genesis],
@@ -769,6 +785,18 @@ impl Folder<'_> {
                 }
                 self.state.delegations.remove(delegation);
                 "delegation revoked".to_owned()
+            }
+            Body::Mail { sealed } => {
+                if sealed.len() > 64 * 1024 {
+                    return Err("message too large");
+                }
+                self.state.mails.push(Mail {
+                    op: hash,
+                    from: author,
+                    time,
+                    sealed: sealed.clone(),
+                });
+                "sealed message sent".to_owned()
             }
             Body::SetRecovery { threshold, shares } => {
                 if *threshold == 0 || usize::from(*threshold) > shares.len() {

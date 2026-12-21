@@ -10,3 +10,4 @@ pub mod placement;
 pub mod proof;
 pub mod record;
 pub mod redundancy;
+pub mod sponsor;

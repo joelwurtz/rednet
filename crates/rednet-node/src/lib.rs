@@ -704,6 +704,23 @@ impl<S: Store> Node<S> {
     ///
     /// Fails if the fragments do not match the manifest or cannot be placed.
     pub fn put(&mut self, manifest: Manifest, fragments: Vec<Fragment>) -> Result<(), ClientError> {
+        let quota = self.config.quota;
+        self.put_for(manifest, fragments, quota, None)
+    }
+
+    /// Like [`Self::put`], charging `quota` (with a sponsorship token when
+    /// it is not this user's own: writes into a folder shared with them).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the fragments do not match the manifest or cannot be placed.
+    pub fn put_for(
+        &mut self,
+        manifest: Manifest,
+        fragments: Vec<Fragment>,
+        quota: QuotaId,
+        sponsor: Option<Vec<u8>>,
+    ) -> Result<(), ClientError> {
         let object = manifest.id();
         if fragments.len() != manifest.fragment_digests().len()
             || fragments
@@ -720,7 +737,8 @@ impl<S: Store> Node<S> {
                 epoch: 1,
                 holders,
                 owner: self.id,
-                quota: self.config.quota,
+                quota,
+                sponsor,
             },
             manifest,
         };
@@ -902,6 +920,38 @@ impl<S: Store> Node<S> {
             }
         }
         usage
+    }
+
+    /// Whether `from` may upload a new object charged to `placement.quota`:
+    /// its own quota, or another's with a valid sponsorship token.
+    fn may_charge(&self, from: NodeId, placement: &PlacementRecord) -> bool {
+        if self.device_quotas.is_empty() || placement.epoch > 1 {
+            return true; // no registry information, or a repair
+        }
+        let sender = if from == self.id {
+            Some(self.config.quota)
+        } else {
+            self.device_quotas.get(&from).copied()
+        };
+        let Some(sender) = sender else { return false };
+        if sender == placement.quota {
+            return true;
+        }
+        let Some(token) = placement
+            .sponsor
+            .as_deref()
+            .and_then(rednet_core::sponsor::Sponsor::from_bytes)
+        else {
+            return false;
+        };
+        let signer = self
+            .device_quotas
+            .get(&NodeId::from_bytes(token.device))
+            .copied();
+        token.owner == placement.quota.0
+            && token.beneficiary == sender.0
+            && signer == Some(placement.quota)
+            && token.is_valid(self.now)
     }
 
     /// Registry-wide usage of `quota`, from every node's latest report.
@@ -1168,6 +1218,10 @@ impl<S: Store> Node<S> {
             && !existing
             && let Some(quotas) = &self.quotas
         {
+            if !self.may_charge(from, &located.placement) {
+                self.send(from, refuse(Refusal::QuotaExceeded));
+                return;
+            }
             let limit = quotas.get(&located.placement.quota).copied().unwrap_or(0);
             // The whole object counts, not only this host's fragment.
             let object_cost =
@@ -1935,6 +1989,7 @@ impl<S: Store> Node<S> {
                 holders,
                 owner: located.placement.owner,
                 quota: located.placement.quota,
+                sponsor: located.placement.sponsor.clone(),
             },
         };
         Some((next, fragments, pending))

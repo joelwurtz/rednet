@@ -24,6 +24,9 @@ pub struct PlacementRecord {
     pub owner: NodeId,
     /// Quota the object counts against (its owner's user identifier).
     pub quota: QuotaId,
+    /// Token letting the uploader charge `quota` when it is not their own
+    /// (writes into a folder shared with them).
+    pub sponsor: Option<Vec<u8>>,
 }
 
 impl PlacementRecord {
@@ -33,6 +36,9 @@ impl PlacementRecord {
         let mut hasher = blake3::Hasher::new_derive_key("rednet 2026-12 placement tag v1");
         hasher.update(&self.epoch.to_be_bytes());
         hasher.update(&self.quota.0);
+        if let Some(sponsor) = &self.sponsor {
+            hasher.update(sponsor);
+        }
         for holder in &self.holders {
             hasher.update(holder.as_bytes());
         }

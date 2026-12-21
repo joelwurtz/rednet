@@ -33,6 +33,8 @@ fn errno(e: &FsError) -> Errno {
         FsError::Exists => Errno::EEXIST,
         FsError::NotEmpty => Errno::ENOTEMPTY,
         FsError::InvalidName => Errno::EINVAL,
+        FsError::Denied => Errno::EACCES,
+        FsError::Full => Errno::ENOSPC,
         FsError::Corrupted | FsError::Backend(_) => Errno::EIO,
     }
 }

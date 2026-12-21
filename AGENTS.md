@@ -15,7 +15,8 @@ rednet est un système de fichiers distribué, chiffré de bout en bout, partag�
 - **Jalon 3 — registre : fait** (`rednet-registry`) : identités (phrase de 24 mots, appareils, récupération sociale), DAG d'opérations signées, rôles, invitations, délais d'opposition, quotas, délégations ; quotas et disponibilité mesurée côté nœud.
 - **Jalon 4 — réseau réel et démon : fait** (`rednet-net`, `rednetd`, `rednet-cli`) : transport iroh, démon persistant (fragments sur disque, journal du registre, instantané du nœud), API locale, commande `rednet` ; test d'intégration avec plusieurs démons réels.
 - **Jalon 5 — arborescence, versions, FUSE : fait** (`rednet-fs`, `rednet-fuse`, enregistrements mutables dans `rednet-node`) : dossiers CRDT chiffrés, versions restaurables, copies de conflit, ramasse-miettes respectant la rétention, cache LRU et hors-ligne, montage FUSE ; commandes `rednet ls/upload/download/mount…`.
-- Prochain jalon : **jalon 6 — partage, espace public, audit** (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation valide l'invariant de durabilité.
+- **Jalon 6 — partage, espace public, audit : fait** : partages de fichiers et dossiers en lecture ou écriture avec expiration, révocation par rotation de clés, jetons de parrainage de quota, espace public distribué par les admins avec règles auteur/admin, opérations de dossier signées et journal d'audit par dossier.
+- Prochain jalon : **jalon 7 — clients Windows (Cloud Files) et macOS (File Provider)** (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation valide l'invariant de durabilité.
 
 ## Organisation prévue du workspace
 

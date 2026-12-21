@@ -1,13 +1,20 @@
-//! rednet file system (`docs/design.md` §7).
+//! rednet file system (`docs/design.md` §7, §8, §9 and §10).
 //!
 //! An encrypted tree of directories ([`dir`]) whose files are lists of
 //! content-defined, per-user deduplicated chunks. The storage network is
 //! reached through the [`Backend`] trait (the daemon in production, memory
 //! in tests). Reads go through a local LRU [`cache::Cache`].
+//!
+//! The visible tree has three areas:
+//! - the user's own files, at the root;
+//! - [`SHARED_DIR`]: files and folders other members shared with the user;
+//! - [`PUBLIC_DIR`]: the registry's public space, readable and writable by
+//!   every member, where only an entry's author or an admin may change it.
 
 pub mod cache;
 pub mod dir;
 pub mod memory;
+pub mod share;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -17,11 +24,22 @@ use std::sync::Mutex;
 use rednet_core::chunking::Chunker;
 use rednet_core::object::{Digest, ObjectKey};
 use rednet_core::record::Record;
+use rednet_registry::identity::{DeviceKey, random_bytes};
 
 use crate::cache::Cache;
 use crate::dir::{
-    Change, ChunkRef, DirCap, DirOp, DirState, Entry, FileVersion, Listing, OpId, Version,
+    BOX_ENTRY, Change, ChunkRef, DirCap, DirOp, DirState, Entry, FileVersion, Listing, OpId,
+    Version,
 };
+use crate::share::{Grant, OutgoingShare, SharedKind};
+
+/// Folder listing what others shared with the user.
+pub const SHARED_DIR: &str = "Partagés avec moi";
+/// Folder of the registry's public space.
+pub const PUBLIC_DIR: &str = "Espace public";
+/// Hidden folder of the user's tree holding rednet's own bookkeeping.
+const META_DIR: &str = ".rednet";
+const SHARES_FILE: &str = ".rednet/shares";
 
 /// File system failures.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -47,12 +65,32 @@ pub enum FsError {
     /// Invalid name.
     #[error("invalid name")]
     InvalidName,
+    /// Not allowed (public space rules, sharing someone else's files...).
+    #[error("permission denied")]
+    Denied,
+    /// The public space is full.
+    #[error("the public space is full")]
+    Full,
     /// Data could not be decrypted or parsed.
     #[error("corrupted data")]
     Corrupted,
     /// The storage network failed.
     #[error("storage error: {0}")]
     Backend(String),
+}
+
+/// Whose quota an upload is charged to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Charge {
+    /// The uploader's own quota.
+    Own,
+    /// A folder owner's quota, with their sponsorship token.
+    Sponsored {
+        /// Owner's user identifier.
+        owner: [u8; 32],
+        /// Token signed by one of the owner's devices.
+        token: Vec<u8>,
+    },
 }
 
 /// What the file system needs from the storage network.
@@ -62,6 +100,7 @@ pub trait Backend: Send + Sync {
         &self,
         plaintext: Vec<u8>,
         key: ObjectKey,
+        charge: Charge,
     ) -> impl Future<Output = Result<ChunkRef, FsError>> + Send;
     /// Reads and decrypts a chunk.
     fn get_chunk(&self, chunk: &ChunkRef) -> impl Future<Output = Result<Vec<u8>, FsError>> + Send;
@@ -95,31 +134,25 @@ pub struct Stat {
     pub mtime: u64,
 }
 
-impl Stat {
-    fn of(listing: &Listing) -> Self {
-        match &listing.entry {
-            Entry::File(file) => Self {
-                name: listing.name.clone(),
-                kind: Kind::File,
-                size: file.size,
-                mtime: file.mtime,
-            },
-            Entry::Dir(_) => Self {
-                name: listing.name.clone(),
-                kind: Kind::Dir,
-                size: 0,
-                mtime: listing.time,
-            },
-        }
-    }
+/// One line of a folder's audit log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditLine {
+    /// When.
+    pub time: u64,
+    /// Who (user identifier).
+    pub author: [u8; 32],
+    /// Who, by name when known.
+    pub author_name: String,
+    /// What happened.
+    pub what: String,
 }
 
 /// Keys of the local user and device.
 #[derive(Debug, Clone)]
 pub struct Owner {
-    /// This device (vector clock entry).
-    pub device: [u8; 32],
-    /// The user (audit).
+    /// This device's secret key (signs directory operations).
+    pub device_key: [u8; 32],
+    /// The user.
     pub user: [u8; 32],
     /// Key deriving per-chunk keys (deduplication).
     pub dedup: [u8; 32],
@@ -127,10 +160,66 @@ pub struct Owner {
     pub chunking: [u8; 32],
 }
 
+impl Owner {
+    fn device(&self) -> [u8; 32] {
+        DeviceKey::from_bytes(self.device_key).id().0
+    }
+}
+
+/// Registry members, to check who wrote what.
+#[derive(Debug, Clone, Default)]
+pub struct Members {
+    /// Device → user.
+    pub devices: BTreeMap<[u8; 32], [u8; 32]>,
+    /// Admins.
+    pub admins: BTreeSet<[u8; 32]>,
+    /// User → display name.
+    pub names: BTreeMap<[u8; 32], String>,
+}
+
 struct CachedDir {
     state: DirState,
     clock: BTreeMap<[u8; 32], u64>,
     fetched: u64,
+}
+
+/// Which area of the tree a directory belongs to.
+#[derive(Debug, Clone)]
+enum Area {
+    Own,
+    Shared { charge: Charge },
+    Public,
+}
+
+/// A directory with its area.
+#[derive(Debug, Clone)]
+struct Ctx {
+    cap: DirCap,
+    area: Area,
+}
+
+impl Ctx {
+    fn child(&self, cap: DirCap) -> Self {
+        Self {
+            cap,
+            area: self.area.clone(),
+        }
+    }
+
+    fn charge(&self) -> Charge {
+        match &self.area {
+            Area::Shared { charge } => charge.clone(),
+            Area::Own | Area::Public => Charge::Own,
+        }
+    }
+}
+
+/// Result of resolving a path: its parent directory (absent for virtual
+/// entries such as the members of [`SHARED_DIR`]), its name, and the entry.
+struct Resolved {
+    parent: Option<Ctx>,
+    name: String,
+    listing: Option<Listing>,
 }
 
 /// A mounted tree.
@@ -142,6 +231,9 @@ pub struct Fs<B> {
     cache: Mutex<Cache>,
     dirs: Mutex<BTreeMap<Digest, CachedDir>>,
     offline: Mutex<BTreeSet<String>>,
+    members: Mutex<Option<Members>>,
+    grants: Mutex<BTreeMap<String, Grant>>,
+    public: Mutex<Option<(DirCap, u64)>>,
     /// Directory listings are reused for this long before refetching.
     pub dir_ttl_ms: u64,
 }
@@ -179,6 +271,29 @@ fn split(path: &str) -> Result<Vec<&str>, FsError> {
     Ok(parts)
 }
 
+fn stat_of(listing: &Listing, size: u64, mtime: u64) -> Stat {
+    let kind = if matches!(listing.entry, Entry::Dir(_)) {
+        Kind::Dir
+    } else {
+        Kind::File
+    };
+    Stat {
+        name: listing.name.clone(),
+        kind,
+        size,
+        mtime,
+    }
+}
+
+fn virtual_dir(name: &str) -> Stat {
+    Stat {
+        name: name.to_owned(),
+        kind: Kind::Dir,
+        size: 0,
+        mtime: 0,
+    }
+}
+
 impl<B: Backend> Fs<B> {
     /// Opens a tree rooted at `root`, caching chunks in `cache_dir`.
     ///
@@ -202,6 +317,9 @@ impl<B: Backend> Fs<B> {
             cache: Mutex::new(cache),
             dirs: Mutex::new(BTreeMap::new()),
             offline: Mutex::new(BTreeSet::new()),
+            members: Mutex::new(None),
+            grants: Mutex::new(BTreeMap::new()),
+            public: Mutex::new(None),
             dir_ttl_ms: 1_000,
         })
     }
@@ -225,23 +343,98 @@ impl<B: Backend> Fs<B> {
         }
     }
 
+    /// Registry members: operations not signed by a member device of their
+    /// claimed author are ignored from now on.
+    pub fn set_members(&self, members: Members) {
+        if let Ok(mut m) = self.members.lock() {
+            *m = Some(members);
+        }
+    }
+
+    /// Shares received from other members (expired and revoked ones are
+    /// hidden).
+    pub fn set_grants(&self, grants: Vec<Grant>) {
+        let now = now_ms();
+        let mut shown: BTreeMap<String, Grant> = BTreeMap::new();
+        for grant in grants.into_iter().filter(|g| g.is_active(now)) {
+            let mut name = format!("{} - {}", grant.from_name, grant.name);
+            let mut n = 2;
+            while shown.get(&name).is_some_and(|g| g.id != grant.id) {
+                name = format!("{} - {} ({n})", grant.from_name, grant.name);
+                n += 1;
+            }
+            shown.insert(name, grant);
+        }
+        if let Ok(mut g) = self.grants.lock() {
+            *g = shown;
+        }
+    }
+
+    /// The registry's public space and its size limit.
+    pub fn set_public(&self, public: Option<(DirCap, u64)>) {
+        if let Ok(mut p) = self.public.lock() {
+            *p = public;
+        }
+    }
+
+    // ----- directories -----------------------------------------------------
+
+    /// Keeps only valid operations: signed by a device of their author and,
+    /// in the public space, changing only the author's own entries (admins
+    /// may change anything).
+    fn sanitize(&self, area: &Area, state: DirState) -> DirState {
+        let Some(members) = self.members.lock().ok().and_then(|m| m.clone()) else {
+            return state;
+        };
+        let signed = state.filtered(|_, op| {
+            op.is_signed() && members.devices.get(&op.device) == Some(&op.author)
+        });
+        if !matches!(area, Area::Public) {
+            return signed;
+        }
+        let authors: BTreeMap<OpId, [u8; 32]> = signed
+            .ops()
+            .iter()
+            .map(|(id, op)| (*id, op.author))
+            .collect();
+        signed.filtered(|_, op| {
+            let targets = match &op.change {
+                Change::Put { replaces, .. } => replaces,
+                Change::Remove { removes, .. } => removes,
+                Change::Note { .. } => return true,
+            };
+            members.admins.contains(&op.author)
+                || targets
+                    .iter()
+                    .all(|t| authors.get(t).is_none_or(|a| *a == op.author))
+        })
+    }
+
     async fn load(
         &self,
-        cap: &DirCap,
+        ctx: &Ctx,
         fresh: bool,
     ) -> Result<(DirState, BTreeMap<[u8; 32], u64>), FsError> {
-        let id = cap.id();
-        if !fresh
-            && let Ok(dirs) = self.dirs.lock()
-            && let Some(cached) = dirs.get(&id)
-            && now_ms().saturating_sub(cached.fetched) < self.dir_ttl_ms
-        {
-            return Ok((cached.state.clone(), cached.clock.clone()));
-        }
-        let records = self.backend.get_records(id).await?;
-        let (state, clock) = dir::open(cap, &records)?;
-        self.remember(id, &state, &clock);
-        Ok((state, clock))
+        let id = ctx.cap.id();
+        let cached = if fresh {
+            None
+        } else {
+            self.dirs.lock().ok().and_then(|dirs| {
+                dirs.get(&id)
+                    .filter(|c| now_ms().saturating_sub(c.fetched) < self.dir_ttl_ms)
+                    .map(|c| (c.state.clone(), c.clock.clone()))
+            })
+        };
+        let (state, clock) = match cached {
+            Some(found) => found,
+            None => {
+                let records = self.backend.get_records(id).await?;
+                let (state, clock) = dir::open(&ctx.cap, &records)?;
+                self.remember(id, &state, &clock);
+                (state, clock)
+            }
+        };
+        Ok((self.sanitize(&ctx.area, state), clock))
     }
 
     fn remember(&self, id: Digest, state: &DirState, clock: &BTreeMap<[u8; 32], u64>) {
@@ -258,43 +451,164 @@ impl<B: Backend> Fs<B> {
     }
 
     /// Applies `changes` to a directory (re-reading it first) and stores it.
+    /// `changes` receives the time to give new operations.
     async fn update(
         &self,
-        cap: &DirCap,
-        changes: impl FnOnce(&mut DirState) -> Result<(), FsError>,
+        ctx: &Ctx,
+        changes: impl FnOnce(&mut DirState, u64) -> Result<(), FsError>,
     ) -> Result<(), FsError> {
-        if !cap.can_write() {
+        if !ctx.cap.can_write() {
             return Err(FsError::ReadOnly);
         }
-        let (mut state, mut clock) = self.load(cap, true).await?;
-        changes(&mut state)?;
-        *clock.entry(self.owner.device).or_default() += 1;
-        let record = dir::seal(cap, &state, clock.clone())?;
+        // The raw state is extended: others' invalid operations are kept
+        // (they are filtered on read; dropping them would not undo them).
+        let records = self.backend.get_records(ctx.cap.id()).await?;
+        let (mut state, mut clock) = dir::open(&ctx.cap, &records)?;
+        let time = stamp(&state);
+        changes(&mut state, time)?;
+        *clock.entry(self.owner.device()).or_default() += 1;
+        let record = dir::seal(&ctx.cap, &state, clock.clone())?;
         self.backend.put_record(record).await?;
-        self.remember(cap.id(), &state, &clock);
+        self.remember(ctx.cap.id(), &state, &clock);
         Ok(())
     }
 
-    /// Capability of the directory at `path`.
-    async fn dir_cap(&self, parts: &[&str]) -> Result<DirCap, FsError> {
-        let mut cap = self.root.clone();
-        for part in parts {
-            let (state, _) = self.load(&cap, false).await?;
+    fn op(&self, time: u64, change: Change) -> DirOp {
+        DirOp::signed(&self.owner.device_key, self.owner.user, time, change)
+    }
+
+    fn grant(&self, name: &str) -> Option<Grant> {
+        self.grants.lock().ok()?.get(name).cloned()
+    }
+
+    fn grant_ctx(grant: &Grant) -> Ctx {
+        let charge = match &grant.sponsor {
+            Some(token) => Charge::Sponsored {
+                owner: grant.from,
+                token: token.clone(),
+            },
+            None => Charge::Own,
+        };
+        Ctx {
+            cap: grant.cap.clone(),
+            area: Area::Shared { charge },
+        }
+    }
+
+    fn public_ctx(&self) -> Option<Ctx> {
+        let (cap, _) = self.public.lock().ok()?.clone()?;
+        Some(Ctx {
+            cap,
+            area: Area::Public,
+        })
+    }
+
+    /// Directory at `parts`.
+    async fn dir_ctx(&self, parts: &[&str]) -> Result<Ctx, FsError> {
+        let (mut ctx, rest) = match parts {
+            [first, name, rest @ ..] if *first == SHARED_DIR => {
+                let grant = self.grant(name).ok_or(FsError::NotFound)?;
+                if grant.kind == SharedKind::File {
+                    return Err(FsError::NotADirectory);
+                }
+                (Self::grant_ctx(&grant), rest)
+            }
+            [first] if *first == SHARED_DIR => return Err(FsError::ReadOnly),
+            [first, rest @ ..] if *first == PUBLIC_DIR => {
+                (self.public_ctx().ok_or(FsError::NotFound)?, rest)
+            }
+            _ => (
+                Ctx {
+                    cap: self.root.clone(),
+                    area: Area::Own,
+                },
+                parts,
+            ),
+        };
+        for part in rest {
+            let (state, _) = self.load(&ctx, false).await?;
             match state.get(part).map(|l| l.entry) {
-                Some(Entry::Dir(child)) => cap = child,
-                Some(Entry::File(_)) => return Err(FsError::NotADirectory),
+                Some(Entry::Dir(child)) => ctx = ctx.child(child),
+                Some(Entry::File(_) | Entry::FileBox(_)) => return Err(FsError::NotADirectory),
                 None => return Err(FsError::NotFound),
             }
         }
-        Ok(cap)
+        Ok(ctx)
     }
 
-    async fn lookup(&self, path: &str) -> Result<(DirCap, String, Option<Listing>), FsError> {
+    async fn resolve(&self, path: &str) -> Result<Resolved, FsError> {
         let parts = split(path)?;
         let (name, parents) = parts.split_last().ok_or(FsError::InvalidName)?;
-        let parent = self.dir_cap(parents).await?;
+        if let [first] = parents
+            && *first == SHARED_DIR
+        {
+            let listing = self.grant(name).map(|g| Listing {
+                name: (*name).to_owned(),
+                op: OpId(g.id),
+                entry: match g.kind {
+                    SharedKind::Folder => Entry::Dir(g.cap.clone()),
+                    SharedKind::File => Entry::FileBox(g.cap.clone()),
+                },
+                time: 0,
+            });
+            return Ok(Resolved {
+                parent: None,
+                name: (*name).to_owned(),
+                listing,
+            });
+        }
+        let parent = self.dir_ctx(parents).await?;
         let (state, _) = self.load(&parent, false).await?;
-        Ok((parent, (*name).to_owned(), state.get(name)))
+        Ok(Resolved {
+            listing: state.get(name),
+            parent: Some(parent),
+            name: (*name).to_owned(),
+        })
+    }
+
+    /// Directory of a file box: under its parent, or a shared file.
+    fn box_ctx(&self, resolved: &Resolved, cap: DirCap) -> Ctx {
+        match (&resolved.parent, self.grant(&resolved.name)) {
+            (Some(parent), _) => parent.child(cap),
+            (None, Some(grant)) => Self::grant_ctx(&grant),
+            (None, None) => Ctx {
+                cap,
+                area: Area::Own,
+            },
+        }
+    }
+
+    /// Current version of the file at `path`, and where it is stored (the
+    /// directory and entry name to update for a new version).
+    async fn file(&self, path: &str) -> Result<(FileVersion, Ctx, String), FsError> {
+        let resolved = self.resolve(path).await?;
+        match resolved.listing.clone().map(|l| l.entry) {
+            Some(Entry::File(file)) => Ok((
+                file,
+                resolved.parent.ok_or(FsError::NotFound)?,
+                resolved.name,
+            )),
+            Some(Entry::FileBox(cap)) => {
+                let ctx = self.box_ctx(&resolved, cap);
+                let (state, _) = self.load(&ctx, false).await?;
+                match state.get(BOX_ENTRY).map(|l| l.entry) {
+                    Some(Entry::File(file)) => Ok((file, ctx, BOX_ENTRY.to_owned())),
+                    _ => Err(FsError::NotFound),
+                }
+            }
+            Some(Entry::Dir(_)) => Err(FsError::IsADirectory),
+            None => Err(FsError::NotFound),
+        }
+    }
+
+    /// Where a new version of `path` must be written.
+    async fn target(&self, path: &str) -> Result<(Ctx, String), FsError> {
+        let resolved = self.resolve(path).await?;
+        match resolved.listing.clone().map(|l| l.entry) {
+            Some(Entry::Dir(_)) => Err(FsError::IsADirectory),
+            Some(Entry::FileBox(cap)) => Ok((self.box_ctx(&resolved, cap), BOX_ENTRY.to_owned())),
+            _ => Ok((resolved.parent.ok_or(FsError::ReadOnly)?, resolved.name)),
+        }
     }
 
     /// Metadata of `path` (the root is a directory).
@@ -303,16 +617,25 @@ impl<B: Backend> Fs<B> {
     ///
     /// Fails if the path does not exist.
     pub async fn stat(&self, path: &str) -> Result<Stat, FsError> {
-        if split(path)?.is_empty() {
-            return Ok(Stat {
-                name: String::new(),
-                kind: Kind::Dir,
-                size: 0,
-                mtime: 0,
-            });
+        let parts = split(path)?;
+        match parts.as_slice() {
+            [] => return Ok(virtual_dir("")),
+            [only] if *only == SHARED_DIR => return Ok(virtual_dir(SHARED_DIR)),
+            [only] if *only == PUBLIC_DIR && self.public_ctx().is_some() => {
+                return Ok(virtual_dir(PUBLIC_DIR));
+            }
+            _ => {}
         }
-        let (_, _, listing) = self.lookup(path).await?;
-        listing.as_ref().map(Stat::of).ok_or(FsError::NotFound)
+        let resolved = self.resolve(path).await?;
+        let listing = resolved.listing.clone().ok_or(FsError::NotFound)?;
+        match &listing.entry {
+            Entry::Dir(_) => Ok(stat_of(&listing, 0, listing.time)),
+            Entry::File(file) => Ok(stat_of(&listing, file.size, file.mtime)),
+            Entry::FileBox(_) => {
+                let (file, _, _) = self.file(path).await?;
+                Ok(stat_of(&listing, file.size, file.mtime))
+            }
+        }
     }
 
     /// Entries of the directory at `path`.
@@ -321,18 +644,56 @@ impl<B: Backend> Fs<B> {
     ///
     /// Fails if the path is not a directory.
     pub async fn read_dir(&self, path: &str) -> Result<Vec<Stat>, FsError> {
-        let cap = self.dir_cap(&split(path)?).await?;
-        let (state, _) = self.load(&cap, false).await?;
-        Ok(state.list().iter().map(Stat::of).collect())
+        let parts = split(path)?;
+        if parts.as_slice() == [SHARED_DIR] {
+            let grants: Vec<(String, SharedKind)> = self
+                .grants
+                .lock()
+                .map(|g| g.iter().map(|(n, g)| (n.clone(), g.kind)).collect())
+                .unwrap_or_default();
+            let mut out = Vec::new();
+            for (name, kind) in grants {
+                match kind {
+                    SharedKind::Folder => out.push(virtual_dir(&name)),
+                    SharedKind::File => {
+                        if let Ok(stat) = self.stat(&format!("/{SHARED_DIR}/{name}")).await {
+                            out.push(stat);
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        let ctx = self.dir_ctx(&parts).await?;
+        let (state, _) = self.load(&ctx, false).await?;
+        let mut out = Vec::new();
+        for listing in state.list() {
+            if parts.is_empty() && listing.name == META_DIR {
+                continue;
+            }
+            match &listing.entry {
+                Entry::Dir(_) => out.push(stat_of(&listing, 0, listing.time)),
+                Entry::File(file) => out.push(stat_of(&listing, file.size, file.mtime)),
+                Entry::FileBox(cap) => {
+                    let (boxed, _) = self.load(&ctx.child(cap.clone()), false).await?;
+                    if let Some(Entry::File(file)) = boxed.get(BOX_ENTRY).map(|l| l.entry) {
+                        out.push(stat_of(&listing, file.size, file.mtime));
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            if self.grants.lock().is_ok_and(|g| !g.is_empty()) {
+                out.push(virtual_dir(SHARED_DIR));
+            }
+            if self.public_ctx().is_some() {
+                out.push(virtual_dir(PUBLIC_DIR));
+            }
+        }
+        Ok(out)
     }
 
-    async fn file(&self, path: &str) -> Result<FileVersion, FsError> {
-        match self.lookup(path).await?.2.map(|l| l.entry) {
-            Some(Entry::File(file)) => Ok(file),
-            Some(Entry::Dir(_)) => Err(FsError::IsADirectory),
-            None => Err(FsError::NotFound),
-        }
-    }
+    // ----- reading ---------------------------------------------------------
 
     async fn chunk(&self, chunk: &ChunkRef) -> Result<Vec<u8>, FsError> {
         if let Some(bytes) = self
@@ -359,7 +720,7 @@ impl<B: Backend> Fs<B> {
     ///
     /// Fails if the file does not exist or cannot be read.
     pub async fn read(&self, path: &str) -> Result<Vec<u8>, FsError> {
-        let file = self.file(path).await?;
+        let (file, _, _) = self.file(path).await?;
         self.read_version(&file, 0, file.size).await
     }
 
@@ -369,7 +730,7 @@ impl<B: Backend> Fs<B> {
     ///
     /// Fails if the file does not exist or cannot be read.
     pub async fn read_at(&self, path: &str, offset: u64, len: u64) -> Result<Vec<u8>, FsError> {
-        let file = self.file(path).await?;
+        let (file, _, _) = self.file(path).await?;
         self.read_version(&file, offset, len).await
     }
 
@@ -398,6 +759,8 @@ impl<B: Backend> Fs<B> {
         Ok(out)
     }
 
+    // ----- writing ---------------------------------------------------------
+
     /// Writes a new version of the file at `path` (creating it if needed).
     ///
     /// Resolves once every chunk is durable and the directory updated.
@@ -406,12 +769,18 @@ impl<B: Backend> Fs<B> {
     ///
     /// Fails if the parent is missing, read-only, or storage fails.
     pub async fn write(&self, path: &str, data: &[u8]) -> Result<(), FsError> {
-        let (parent, name, existing) = self.lookup(path).await?;
-        if matches!(existing.as_ref().map(|l| &l.entry), Some(Entry::Dir(_))) {
-            return Err(FsError::IsADirectory);
-        }
-        if !parent.can_write() {
+        let (ctx, name) = self.target(path).await?;
+        if !ctx.cap.can_write() {
             return Err(FsError::ReadOnly);
+        }
+        if matches!(ctx.area, Area::Public) {
+            let (state, _) = self.load(&ctx, false).await?;
+            if let Some(existing) = state.get(&name)
+                && !self.may_change(&ctx, &existing, &state)
+            {
+                return Err(FsError::Denied);
+            }
+            self.check_public_space(data.len() as u64).await?;
         }
         let offline = self
             .offline
@@ -422,7 +791,7 @@ impl<B: Backend> Fs<B> {
             let key = *blake3::keyed_hash(&self.owner.dedup, piece).as_bytes();
             let chunk = self
                 .backend
-                .put_chunk(piece.to_vec(), ObjectKey::from_bytes(key))
+                .put_chunk(piece.to_vec(), ObjectKey::from_bytes(key), ctx.charge())
                 .await?;
             if let Ok(mut cache) = self.cache.lock() {
                 cache.put(chunk.object, piece);
@@ -437,27 +806,72 @@ impl<B: Backend> Fs<B> {
             mtime: now_ms(),
             chunks,
         };
-        self.put_entry(&parent, &name, Entry::File(file)).await
+        self.put_entry(&ctx, &name, Entry::File(file)).await
     }
 
-    async fn put_entry(&self, parent: &DirCap, name: &str, entry: Entry) -> Result<(), FsError> {
-        let (device, user) = (self.owner.device, self.owner.user);
+    async fn check_public_space(&self, extra: u64) -> Result<(), FsError> {
+        let Some((cap, max)) = self.public.lock().ok().and_then(|p| p.clone()) else {
+            return Err(FsError::NotFound);
+        };
+        let used = self
+            .tree_size(&Ctx {
+                cap,
+                area: Area::Public,
+            })
+            .await?;
+        if used.saturating_add(extra) > max {
+            Err(FsError::Full)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn tree_size(&self, ctx: &Ctx) -> Result<u64, FsError> {
+        let (state, _) = self.load(ctx, false).await?;
+        let mut total = 0;
+        for listing in state.list() {
+            total += match listing.entry {
+                Entry::File(file) => file.size,
+                Entry::Dir(cap) | Entry::FileBox(cap) => {
+                    Box::pin(self.tree_size(&ctx.child(cap))).await?
+                }
+            };
+        }
+        Ok(total)
+    }
+
+    async fn put_entry(&self, ctx: &Ctx, name: &str, entry: Entry) -> Result<(), FsError> {
         let name = name.to_owned();
-        self.update(parent, move |state| {
+        self.update(ctx, |state, time| {
             let replaces: Vec<OpId> = state.live(&name).into_iter().map(|(id, _)| id).collect();
-            state.apply(DirOp {
-                time: stamp(state),
-                device,
-                author: user,
-                change: Change::Put {
+            state.apply(self.op(
+                time,
+                Change::Put {
                     name,
                     entry,
                     replaces,
                 },
-            });
+            ));
             Ok(())
         })
         .await
+    }
+
+    /// In the public space, only an entry's author or an admin changes it.
+    fn may_change(&self, ctx: &Ctx, listing: &Listing, state: &DirState) -> bool {
+        if !matches!(ctx.area, Area::Public) {
+            return true;
+        }
+        let members = self
+            .members
+            .lock()
+            .ok()
+            .and_then(|m| m.clone())
+            .unwrap_or_default();
+        members.admins.contains(&self.owner.user)
+            || state
+                .author_of(&listing.op)
+                .is_none_or(|a| a == self.owner.user)
     }
 
     /// Creates a directory.
@@ -466,11 +880,12 @@ impl<B: Backend> Fs<B> {
     ///
     /// Fails if the name exists or the parent is read-only.
     pub async fn mkdir(&self, path: &str) -> Result<(), FsError> {
-        let (parent, name, existing) = self.lookup(path).await?;
-        if existing.is_some() {
+        let resolved = self.resolve(path).await?;
+        if resolved.listing.is_some() {
             return Err(FsError::Exists);
         }
-        self.put_entry(&parent, &name, Entry::Dir(DirCap::generate()))
+        let parent = resolved.parent.ok_or(FsError::ReadOnly)?;
+        self.put_entry(&parent, &resolved.name, Entry::Dir(DirCap::generate()))
             .await
     }
 
@@ -479,27 +894,35 @@ impl<B: Backend> Fs<B> {
     ///
     /// # Errors
     ///
-    /// Fails if the path is missing, a non-empty directory, or read-only.
+    /// Fails if the path is missing, a non-empty directory, read-only, or
+    /// (in the public space) someone else's entry.
     pub async fn remove(&self, path: &str) -> Result<(), FsError> {
-        let (parent, name, existing) = self.lookup(path).await?;
-        let listing = existing.ok_or(FsError::NotFound)?;
+        let resolved = self.resolve(path).await?;
+        let listing = resolved.listing.ok_or(FsError::NotFound)?;
+        let parent = resolved.parent.ok_or(FsError::ReadOnly)?;
         if let Entry::Dir(cap) = &listing.entry
-            && !self.load(cap, true).await?.0.list().is_empty()
+            && !self
+                .load(&parent.child(cap.clone()), true)
+                .await?
+                .0
+                .list()
+                .is_empty()
         {
             return Err(FsError::NotEmpty);
         }
-        let (device, user) = (self.owner.device, self.owner.user);
-        let op = listing.op;
-        self.update(&parent, move |state| {
-            state.apply(DirOp {
-                time: stamp(state),
-                device,
-                author: user,
-                change: Change::Remove {
+        let (state, _) = self.load(&parent, false).await?;
+        if !self.may_change(&parent, &listing, &state) {
+            return Err(FsError::Denied);
+        }
+        let name = resolved.name;
+        self.update(&parent, |state, time| {
+            state.apply(self.op(
+                time,
+                Change::Remove {
                     name,
-                    removes: vec![op],
+                    removes: vec![listing.op],
                 },
-            });
+            ));
             Ok(())
         })
         .await
@@ -509,57 +932,59 @@ impl<B: Backend> Fs<B> {
     ///
     /// # Errors
     ///
-    /// Fails if `from` is missing or a directory is involved read-only.
+    /// Fails if `from` is missing or a directory involved is read-only.
     pub async fn rename(&self, from: &str, to: &str) -> Result<(), FsError> {
-        let (from_parent, from_name, existing) = self.lookup(from).await?;
-        let listing = existing.ok_or(FsError::NotFound)?;
-        let (to_parent, to_name, target) = self.lookup(to).await?;
-        if matches!(target.map(|t| t.entry), Some(Entry::Dir(_))) {
+        let source = self.resolve(from).await?;
+        let listing = source.listing.ok_or(FsError::NotFound)?;
+        let from_parent = source.parent.ok_or(FsError::ReadOnly)?;
+        let target = self.resolve(to).await?;
+        if matches!(
+            target.listing.as_ref().map(|t| &t.entry),
+            Some(Entry::Dir(_))
+        ) {
             return Err(FsError::Exists);
         }
-        let (device, user) = (self.owner.device, self.owner.user);
+        let to_parent = target.parent.ok_or(FsError::ReadOnly)?;
+        let (state, _) = self.load(&from_parent, false).await?;
+        if !self.may_change(&from_parent, &listing, &state) {
+            return Err(FsError::Denied);
+        }
+        let (from_name, to_name) = (source.name, target.name);
         let entry = listing.entry.clone();
         let op = listing.op;
-        if from_parent.id() == to_parent.id() {
+        if from_parent.cap.id() == to_parent.cap.id() {
             return self
-                .update(&from_parent, move |state| {
+                .update(&from_parent, |state, time| {
                     let replaces: Vec<OpId> =
                         state.live(&to_name).into_iter().map(|(id, _)| id).collect();
-                    let time = stamp(state);
-                    state.apply(DirOp {
+                    state.apply(self.op(
                         time,
-                        device,
-                        author: user,
-                        change: Change::Put {
+                        Change::Put {
                             name: to_name,
                             entry,
                             replaces,
                         },
-                    });
-                    state.apply(DirOp {
-                        time,
-                        device,
-                        author: user,
-                        change: Change::Remove {
+                    ));
+                    state.apply(self.op(
+                        time + 1,
+                        Change::Remove {
                             name: from_name,
                             removes: vec![op],
                         },
-                    });
+                    ));
                     Ok(())
                 })
                 .await;
         }
         self.put_entry(&to_parent, &to_name, entry).await?;
-        self.update(&from_parent, move |state| {
-            state.apply(DirOp {
-                time: stamp(state),
-                device,
-                author: user,
-                change: Change::Remove {
+        self.update(&from_parent, |state, time| {
+            state.apply(self.op(
+                time,
+                Change::Remove {
                     name: from_name,
                     removes: vec![op],
                 },
-            });
+            ));
             Ok(())
         })
         .await
@@ -571,10 +996,8 @@ impl<B: Backend> Fs<B> {
     ///
     /// Fails if the parent directory does not exist.
     pub async fn versions(&self, path: &str) -> Result<Vec<Version>, FsError> {
-        let parts = split(path)?;
-        let (name, parents) = parts.split_last().ok_or(FsError::InvalidName)?;
-        let parent = self.dir_cap(parents).await?;
-        Ok(self.load(&parent, false).await?.0.versions(name))
+        let (ctx, name) = self.target(path).await?;
+        Ok(self.load(&ctx, false).await?.0.versions(&name))
     }
 
     /// Makes an older version the current one (a new version is written).
@@ -589,13 +1012,15 @@ impl<B: Backend> Fs<B> {
             .into_iter()
             .find(|v| v.op == version)
             .ok_or(FsError::NotFound)?;
-        let (parent, name, _) = self.lookup(path).await?;
         let file = FileVersion {
             mtime: now_ms(),
             ..old.file
         };
-        self.put_entry(&parent, &name, Entry::File(file)).await
+        let (ctx, name) = self.target(path).await?;
+        self.put_entry(&ctx, &name, Entry::File(file)).await
     }
+
+    // ----- offline ---------------------------------------------------------
 
     /// Keeps `path` (file or directory) always available offline.
     ///
@@ -628,7 +1053,7 @@ impl<B: Backend> Fs<B> {
 
     async fn collect_files(&self, path: &str, out: &mut Vec<FileVersion>) -> Result<(), FsError> {
         match self.stat(path).await?.kind {
-            Kind::File => out.push(self.file(path).await?),
+            Kind::File => out.push(self.file(path).await?.0),
             Kind::Dir => {
                 for entry in self.read_dir(path).await? {
                     let child = format!("{}/{}", path.trim_end_matches('/'), entry.name);
@@ -639,9 +1064,341 @@ impl<B: Backend> Fs<B> {
         Ok(())
     }
 
+    // ----- sharing ----------------------------------------------------------
+
+    async fn outgoing_list(&self) -> Result<Vec<OutgoingShare>, FsError> {
+        match self.read(SHARES_FILE).await {
+            Ok(bytes) => postcard::from_bytes(&bytes).map_err(|_| FsError::Corrupted),
+            Err(FsError::NotFound) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn save_outgoing(&self, shares: &[OutgoingShare]) -> Result<(), FsError> {
+        if self
+            .resolve(&format!("/{META_DIR}"))
+            .await?
+            .listing
+            .is_none()
+        {
+            self.mkdir(&format!("/{META_DIR}")).await?;
+        }
+        let bytes = postcard::to_stdvec(shares).map_err(|_| FsError::Corrupted)?;
+        self.write(SHARES_FILE, &bytes).await
+    }
+
+    /// Shares this user has granted.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the list cannot be read.
+    pub async fn outgoing(&self) -> Result<Vec<OutgoingShare>, FsError> {
+        self.outgoing_list().await
+    }
+
+    /// Capability of the shareable object at `path` (a folder, or a file
+    /// turned into a file box). Only the user's own files can be shared.
+    async fn shareable(&self, path: &str) -> Result<(DirCap, SharedKind), FsError> {
+        let parts = split(path)?;
+        if parts
+            .first()
+            .is_some_and(|p| *p == SHARED_DIR || *p == PUBLIC_DIR || *p == META_DIR)
+        {
+            return Err(FsError::Denied); // no re-sharing (§8)
+        }
+        let resolved = self.resolve(path).await?;
+        let parent = resolved.parent.ok_or(FsError::Denied)?;
+        match resolved.listing.ok_or(FsError::NotFound)?.entry {
+            Entry::Dir(cap) => Ok((cap, SharedKind::Folder)),
+            Entry::FileBox(cap) => Ok((cap, SharedKind::File)),
+            Entry::File(file) => {
+                // Move the file into its own box so it can be shared alone.
+                let boxed = DirCap::generate();
+                self.put_entry(&parent.child(boxed.clone()), BOX_ENTRY, Entry::File(file))
+                    .await?;
+                self.put_entry(&parent, &resolved.name, Entry::FileBox(boxed.clone()))
+                    .await?;
+                Ok((boxed, SharedKind::File))
+            }
+        }
+    }
+
+    fn sponsor_for(&self, to: [u8; 32], write: bool, expires: Option<u64>) -> Option<Vec<u8>> {
+        write.then(|| {
+            rednet_core::sponsor::Sponsor::sign(
+                &self.owner.device_key,
+                self.owner.user,
+                to,
+                expires.unwrap_or(0),
+            )
+            .to_bytes()
+        })
+    }
+
+    /// Shares `path` with a member. Returns the grant to seal and send.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the path is not the user's own file or folder.
+    pub async fn share(
+        &self,
+        path: &str,
+        to: &OutgoingRecipient,
+        write: bool,
+        expires: Option<u64>,
+        from_name: &str,
+    ) -> Result<Grant, FsError> {
+        let (cap, kind) = self.shareable(path).await?;
+        let name = split(path)?.last().copied().unwrap_or_default().to_owned();
+        let id: [u8; 16] = random_bytes();
+        let grant = Grant {
+            id,
+            from: self.owner.user,
+            from_name: from_name.to_owned(),
+            name,
+            cap: if write { cap.clone() } else { cap.read_only() },
+            kind,
+            expires,
+            sponsor: self.sponsor_for(to.user, write, expires),
+            revoked: false,
+        };
+        let mut shares = self.outgoing_list().await?;
+        shares.push(OutgoingShare {
+            id,
+            path: path.to_owned(),
+            to: to.user,
+            to_name: to.name.clone(),
+            to_exchange: to.exchange,
+            write,
+            expires,
+        });
+        self.save_outgoing(&shares).await?;
+        let access = if write {
+            "lecture et écriture"
+        } else {
+            "lecture"
+        };
+        let text = format!("partagé avec {} ({access})", to.name);
+        self.update(
+            &Ctx {
+                cap,
+                area: Area::Own,
+            },
+            |state, time| {
+                state.apply(self.op(time, Change::Note { text }));
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(grant)
+    }
+
+    /// Copies a directory under fresh keys (sub-directories and file boxes
+    /// included). Returns the new capability.
+    async fn rotate(&self, ctx: &Ctx) -> Result<DirCap, FsError> {
+        let records = self.backend.get_records(ctx.cap.id()).await?;
+        let (mut state, _) = dir::open(&ctx.cap, &records)?;
+        let fresh = DirCap::generate();
+        let live: Vec<(String, Entry, OpId)> = state
+            .list()
+            .into_iter()
+            .filter(|l| matches!(l.entry, Entry::Dir(_) | Entry::FileBox(_)))
+            .map(|l| (l.name, l.entry, l.op))
+            .collect();
+        for (name, entry, op) in live {
+            let entry = match entry {
+                Entry::Dir(cap) => Entry::Dir(Box::pin(self.rotate(&ctx.child(cap))).await?),
+                Entry::FileBox(cap) => {
+                    Entry::FileBox(Box::pin(self.rotate(&ctx.child(cap))).await?)
+                }
+                Entry::File(_) => continue,
+            };
+            let time = stamp(&state);
+            state.apply(self.op(
+                time,
+                Change::Put {
+                    name,
+                    entry,
+                    replaces: vec![op],
+                },
+            ));
+        }
+        let record = dir::seal(&fresh, &state, BTreeMap::from([(self.owner.device(), 1)]))?;
+        self.backend.put_record(record).await?;
+        Ok(fresh)
+    }
+
+    /// Revokes a share: the shared object gets new keys, so nothing written
+    /// from now on is readable by the revoked member. Returns the grants to
+    /// send: a revocation notice for the revoked member, and new keys for
+    /// the other members sharing the same object.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the share is unknown or the object cannot be rotated.
+    pub async fn revoke(
+        &self,
+        id: [u8; 16],
+        from_name: &str,
+    ) -> Result<Vec<(OutgoingShare, Grant)>, FsError> {
+        let mut shares = self.outgoing_list().await?;
+        let revoked = shares
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .ok_or(FsError::NotFound)?;
+        let resolved = self.resolve(&revoked.path).await?;
+        let parent = resolved.parent.clone().ok_or(FsError::NotFound)?;
+        let (old, kind) = match resolved.listing.as_ref().map(|l| &l.entry) {
+            Some(Entry::Dir(cap)) => (cap.clone(), SharedKind::Folder),
+            Some(Entry::FileBox(cap)) => (cap.clone(), SharedKind::File),
+            _ => return Err(FsError::NotFound),
+        };
+        let fresh = self.rotate(&parent.child(old)).await?;
+        let entry = match kind {
+            SharedKind::Folder => Entry::Dir(fresh.clone()),
+            SharedKind::File => Entry::FileBox(fresh.clone()),
+        };
+        self.put_entry(&parent, &resolved.name, entry).await?;
+        let text = format!("partage révoqué pour {}", revoked.to_name);
+        self.update(&parent.child(fresh.clone()), |state, time| {
+            state.apply(self.op(time, Change::Note { text }));
+            Ok(())
+        })
+        .await?;
+        shares.retain(|s| s.id != id);
+        self.save_outgoing(&shares).await?;
+        let grant = |share: &OutgoingShare, revoked: bool| Grant {
+            id: share.id,
+            from: self.owner.user,
+            from_name: from_name.to_owned(),
+            name: resolved.name.clone(),
+            cap: if share.write && !revoked {
+                fresh.clone()
+            } else {
+                fresh.read_only()
+            },
+            kind,
+            expires: share.expires,
+            sponsor: if revoked {
+                None
+            } else {
+                self.sponsor_for(share.to, share.write, share.expires)
+            },
+            revoked,
+        };
+        let mut out = vec![(
+            revoked.clone(),
+            Grant {
+                cap: DirCap::generate().read_only(),
+                ..grant(&revoked, true)
+            },
+        )];
+        for share in shares.iter().filter(|s| s.path == revoked.path) {
+            out.push((share.clone(), grant(share, false)));
+        }
+        if let Ok(mut dirs) = self.dirs.lock() {
+            dirs.clear();
+        }
+        Ok(out)
+    }
+
+    /// Outgoing shares past their expiry (to revoke).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the list cannot be read.
+    pub async fn expired_shares(&self) -> Result<Vec<[u8; 16]>, FsError> {
+        let now = now_ms();
+        Ok(self
+            .outgoing_list()
+            .await?
+            .into_iter()
+            .filter(|s| s.expires.is_some_and(|e| e < now))
+            .map(|s| s.id)
+            .collect())
+    }
+
+    // ----- audit -----------------------------------------------------------
+
+    /// Audit log of the folder (or file) at `path`: who created, changed,
+    /// removed or shared what, and when (`docs/design.md` §10).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the path cannot be read.
+    pub async fn history(&self, path: &str) -> Result<Vec<AuditLine>, FsError> {
+        let parts = split(path)?;
+        let (ctx, only) = match self.stat(path).await?.kind {
+            Kind::Dir if parts.as_slice() == [SHARED_DIR] => return Ok(Vec::new()),
+            Kind::Dir => match self.resolve(path).await.ok().and_then(|r| r.listing) {
+                Some(Listing {
+                    entry: Entry::Dir(_),
+                    ..
+                })
+                | None => (self.dir_ctx(&parts).await?, None),
+                Some(_) => return Err(FsError::NotADirectory),
+            },
+            Kind::File => {
+                let (ctx, name) = self.target(path).await?;
+                (ctx, Some(name))
+            }
+        };
+        let names = self
+            .members
+            .lock()
+            .ok()
+            .and_then(|m| m.clone())
+            .unwrap_or_default()
+            .names;
+        let (state, _) = self.load(&ctx, true).await?;
+        Ok(state
+            .history()
+            .into_iter()
+            .filter_map(|(_, op)| {
+                let what = match &op.change {
+                    Change::Put {
+                        name,
+                        entry,
+                        replaces,
+                    } => {
+                        if only.as_ref().is_some_and(|o| o != name) {
+                            return None;
+                        }
+                        let shown = if name == BOX_ENTRY {
+                            "le fichier"
+                        } else {
+                            name.as_str()
+                        };
+                        match (entry, replaces.is_empty()) {
+                            (Entry::Dir(_), _) => format!("dossier {shown} créé"),
+                            (_, true) => format!("{shown} créé"),
+                            (_, false) => format!("{shown} modifié"),
+                        }
+                    }
+                    Change::Remove { name, .. } => {
+                        if only.as_ref().is_some_and(|o| o != name) {
+                            return None;
+                        }
+                        format!("{name} supprimé")
+                    }
+                    Change::Note { text } => text.clone(),
+                };
+                Some(AuditLine {
+                    time: op.time,
+                    author: op.author,
+                    author_name: names.get(&op.author).cloned().unwrap_or_default(),
+                    what,
+                })
+            })
+            .collect())
+    }
+
+    // ----- garbage collection ---------------------------------------------
+
     /// Drops versions older than `retention_ms` (keeping current ones) in
-    /// every writable directory, and releases the chunks nothing references
-    /// any more. Returns the number of chunks released.
+    /// the user's own tree, and releases the chunks nothing references any
+    /// more. Returns the number of chunks released.
     ///
     /// # Errors
     ///
@@ -656,32 +1413,33 @@ impl<B: Backend> Fs<B> {
             if !seen.insert(cap.id()) {
                 continue;
             }
-            let (mut state, _) = self.load(&cap, true).await?;
-            if cap.can_write() {
-                let removed = state.clone().compact(keep_after);
-                if !removed.is_empty() {
-                    let mut gone = Vec::new();
-                    self.update(&cap, |s| {
-                        gone = s.compact(keep_after);
-                        Ok(())
-                    })
-                    .await?;
-                    for op in gone {
-                        if let Change::Put {
-                            entry: Entry::File(file),
-                            ..
-                        } = op.change
-                        {
-                            dropped.extend(file.chunks);
-                        }
+            let ctx = Ctx {
+                cap: cap.clone(),
+                area: Area::Own,
+            };
+            let (mut state, _) = self.load(&ctx, true).await?;
+            if cap.can_write() && !state.clone().compact(keep_after).is_empty() {
+                let mut gone = Vec::new();
+                self.update(&ctx, |s, _| {
+                    gone = s.compact(keep_after);
+                    Ok(())
+                })
+                .await?;
+                for op in gone {
+                    if let Change::Put {
+                        entry: Entry::File(file),
+                        ..
+                    } = op.change
+                    {
+                        dropped.extend(file.chunks);
                     }
-                    state = self.load(&cap, false).await?.0;
                 }
+                state = self.load(&ctx, false).await?.0;
             }
             referenced.extend(state.chunks().iter().map(|c| c.object));
             for op in state.ops().values() {
                 if let Change::Put {
-                    entry: Entry::Dir(child),
+                    entry: Entry::Dir(child) | Entry::FileBox(child),
                     ..
                 } = &op.change
                 {
@@ -697,4 +1455,15 @@ impl<B: Backend> Fs<B> {
         }
         Ok(released.len())
     }
+}
+
+/// Who a share is for.
+#[derive(Debug, Clone)]
+pub struct OutgoingRecipient {
+    /// User identifier.
+    pub user: [u8; 32],
+    /// Display name.
+    pub name: String,
+    /// Exchange key.
+    pub exchange: [u8; 32],
 }

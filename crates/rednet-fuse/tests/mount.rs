@@ -33,7 +33,7 @@ fn tree_behaves_like_a_regular_disk() {
     );
     let backend = MemoryBackend::new();
     let owner = Owner {
-        device: [1; 32],
+        device_key: [1; 32],
         user: [1; 32],
         dedup: [2; 32],
         chunking: [3; 32],
@@ -92,7 +92,7 @@ fn tree_behaves_like_a_regular_disk() {
     let mut other = Fs::new(
         backend,
         Owner {
-            device: [2; 32],
+            device_key: [2; 32],
             ..owner
         },
         DirCap::derive(&[9; 32]),

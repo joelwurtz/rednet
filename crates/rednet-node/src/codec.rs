@@ -17,6 +17,7 @@ struct WireLocated {
     holders: Vec<[u8; 32]>,
     owner: [u8; 32],
     quota: [u8; 32],
+    sponsor: Option<Vec<u8>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,6 +109,7 @@ fn located_to_wire(l: &Located) -> WireLocated {
         holders: l.placement.holders.iter().map(|h| *h.as_bytes()).collect(),
         owner: *l.placement.owner.as_bytes(),
         quota: l.placement.quota.0,
+        sponsor: l.placement.sponsor.clone(),
     }
 }
 
@@ -120,6 +122,7 @@ fn located_from_wire(w: WireLocated) -> Result<Located, CodecError> {
             holders: w.holders.into_iter().map(NodeId::from_bytes).collect(),
             owner: NodeId::from_bytes(w.owner),
             quota: QuotaId(w.quota),
+            sponsor: w.sponsor,
         },
     })
 }
@@ -461,6 +464,7 @@ mod tests {
                 holders: (1..=4).map(|n| NodeId::from_bytes([n; 32])).collect(),
                 owner: NodeId::from_bytes([9; 32]),
                 quota: QuotaId([8; 32]),
+                sponsor: Some(vec![1, 2, 3]),
             },
             manifest,
         };

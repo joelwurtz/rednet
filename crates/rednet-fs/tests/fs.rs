@@ -6,7 +6,7 @@ use rednet_fs::{Fs, FsError, Kind, Owner};
 
 fn owner(device: u8) -> Owner {
     Owner {
-        device: [device; 32],
+        device_key: [device; 32],
         user: [1; 32],
         dedup: [2; 32],
         chunking: [3; 32],

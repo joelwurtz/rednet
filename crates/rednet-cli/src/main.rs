@@ -209,6 +209,31 @@ enum Command {
     },
     /// Unmounts your tree.
     Unmount,
+    /// Shares a file or folder with a member.
+    Share {
+        /// Path in your tree.
+        path: String,
+        /// Member id (see `status`).
+        to: String,
+        /// Allow them to write (their writes count against your quota).
+        #[arg(long)]
+        write: bool,
+        /// Expire after this many hours.
+        #[arg(long)]
+        hours: Option<u32>,
+    },
+    /// Revokes a share (the folder gets new keys).
+    Unshare {
+        /// Share id (see `shares`).
+        id: String,
+    },
+    /// Lists the shares you granted and received.
+    Shares,
+    /// Shows the audit log of a folder or file.
+    History {
+        /// Path in your tree.
+        path: String,
+    },
     /// Stops the daemon.
     Stop,
 }
@@ -308,6 +333,17 @@ fn request(command: Command) -> anyhow::Result<Value> {
             json!({ "cmd": "mount", "mountpoint": absolute(&mountpoint)? })
         }
         Command::Unmount => json!({ "cmd": "unmount" }),
+        Command::Share {
+            path,
+            to,
+            write,
+            hours,
+        } => {
+            json!({ "cmd": "share", "path": path, "to": to, "write": write, "expires_hours": hours })
+        }
+        Command::Unshare { id } => json!({ "cmd": "unshare", "id": id }),
+        Command::Shares => json!({ "cmd": "shares" }),
+        Command::History { path } => json!({ "cmd": "history", "path": path }),
         Command::Stop => json!({ "cmd": "shutdown" }),
     })
 }

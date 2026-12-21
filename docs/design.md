@@ -254,6 +254,15 @@ Ordre : Linux → Windows → macOS. Mobile hors v1.
 - Seul le **propriétaire** révoque et fait tourner les clés. **Pas de partage en cascade.**
 - Les écritures d'un bénéficiaire **comptent dans le quota du propriétaire**.
 
+### 8.1 Mise en œuvre
+
+- **Livraison** : une capability (clé de lecture, et d'écriture si partage en écriture) est scellée pour la clé d'échange du destinataire et publiée dans le registre (opération `Mail`). Le scellement est anonyme : chaque membre essaie de l'ouvrir ; le journal public ne révèle ni le destinataire ni le contenu, seulement qu'un message a été envoyé.
+- **Partage d'un fichier** : le fichier est déplacé dans une « boîte » (un dossier à une entrée) ; le partage suit ses nouvelles versions et se révoque indépendamment du dossier parent.
+- **Révocation** : rotation des clés du dossier partagé et de ses sous-dossiers, nouvelle capability envoyée aux bénéficiaires restants, avis de révocation au bénéficiaire révoqué. Un partage expiré est révoqué automatiquement par le démon du propriétaire ; le destinataire le masque dès l'expiration.
+- **Quota du propriétaire** : un partage en écriture contient un **jeton de parrainage** signé par un appareil du propriétaire ; les hébergeurs n'imputent un envoi au quota d'un autre que sur présentation d'un jeton valide pour l'utilisateur qui envoie. Limite assumée : un jeton reste utilisable jusqu'à son expiration même après révocation.
+- **Opérations signées** : chaque opération de dossier est signée par l'appareil auteur ; une opération non signée par un appareil membre de l'auteur annoncé est ignorée. L'auteur est donc infalsifiable dans le journal d'audit.
+- Le contenu partagé apparaît dans l'arborescence du destinataire sous « Partagés avec moi ».
+
 ## 9. Espace public
 
 - Lecture et écriture pour **tous les membres**.
@@ -261,6 +270,8 @@ Ordre : Linux → Windows → macOS. Mobile hors v1.
 - Taille maximale fixée par le registre.
 - Supprimer ou modifier le fichier d'un autre : réservé à l'**auteur** ou aux **admins** ; les autres ne peuvent qu'ajouter.
 - Rétention applicable.
+
+Mise en œuvre : la capability de l'espace public est créée avec le registre et distribuée automatiquement par les admins à chaque membre (message scellé). Toutes les écritures y sont des opérations signées ; les lecteurs ignorent celles qui modifient ou suppriment l'entrée d'un autre auteur sans être admin, et les clients refusent d'écrire au-delà de la taille maximale. Limite assumée : la clé d'écriture étant partagée, un membre malveillant peut publier une version qui masque temporairement le contenu des autres aux hébergeurs ; les clients honnêtes la fusionnent avec ce qu'ils connaissent et republient à leur prochaine écriture.
 
 ## 10. Audit
 
@@ -272,6 +283,8 @@ Deux journaux, en ajout seul, signés et chaînés par hash :
 | **Par fichier / dossier** | Création, versions, partages accordés/révoqués, écritures des bénéficiaires | Chiffré, propriétaire et bénéficiaires concernés |
 
 Les lectures ne sont pas tracées de façon fiable (voir 2.3).
+
+Mise en œuvre : le journal d'un dossier est l'historique de ses opérations signées (créations, versions, suppressions, partages accordés et révoqués), déchiffrable par quiconque a la clé de lecture du dossier ; commande `rednet history <chemin>`. Le journal du registre (`rednet audit`) liste les opérations de gouvernance.
 
 ## 11. Réseau
 

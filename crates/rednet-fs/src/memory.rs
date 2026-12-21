@@ -8,7 +8,7 @@ use rednet_core::record::{Record, frontier};
 use rednet_core::redundancy::Scheme;
 
 use crate::dir::ChunkRef;
-use crate::{Backend, FsError};
+use crate::{Backend, Charge, FsError};
 
 #[derive(Debug, Default)]
 struct Inner {
@@ -16,6 +16,7 @@ struct Inner {
     records: BTreeMap<Digest, Vec<Record>>,
     released: BTreeSet<[u8; 32]>,
     puts: usize,
+    sponsored: BTreeMap<[u8; 32], usize>,
 }
 
 /// Stores everything in memory; clones share the same storage (several
@@ -49,6 +50,14 @@ impl MemoryBackend {
         if let Ok(mut inner) = self.inner.lock() {
             inner.objects.clear();
         }
+    }
+
+    /// Bytes uploaded at each owner's quota by someone else.
+    #[must_use]
+    pub fn sponsored_bytes(&self, owner: [u8; 32]) -> usize {
+        self.inner
+            .lock()
+            .map_or(0, |i| i.sponsored.get(&owner).copied().unwrap_or(0))
     }
 
     /// Chunks released for deletion.
@@ -88,7 +97,17 @@ impl MemoryBackend {
 const REGISTRY: RegistryId = RegistryId::from_bytes([0x11; 32]);
 
 impl Backend for MemoryBackend {
-    async fn put_chunk(&self, plaintext: Vec<u8>, key: ObjectKey) -> Result<ChunkRef, FsError> {
+    async fn put_chunk(
+        &self,
+        plaintext: Vec<u8>,
+        key: ObjectKey,
+        charge: Charge,
+    ) -> Result<ChunkRef, FsError> {
+        if let Charge::Sponsored { owner, .. } = &charge
+            && let Ok(mut inner) = self.inner.lock()
+        {
+            *inner.sponsored.entry(*owner).or_default() += plaintext.len();
+        }
         let len = u32::try_from(plaintext.len()).map_err(|_| FsError::Corrupted)?;
         let (manifest, fragments) = object::encode(
             REGISTRY,

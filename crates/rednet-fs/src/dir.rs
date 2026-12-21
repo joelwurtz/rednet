@@ -112,7 +112,13 @@ pub enum Entry {
     File(FileVersion),
     /// A subdirectory.
     Dir(DirCap),
+    /// A file whose versions live in their own directory (entry `data`), so
+    /// that it can be shared and revoked independently of its parent.
+    FileBox(DirCap),
 }
+
+/// Name of the single entry of a file box.
+pub const BOX_ENTRY: &str = "data";
 
 /// A change to a directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +139,11 @@ pub enum Change {
         /// Operations removed.
         removes: Vec<OpId>,
     },
+    /// An event for the folder's audit log (share granted, revoked...).
+    Note {
+        /// What happened.
+        text: String,
+    },
 }
 
 /// A change with its author and time.
@@ -146,6 +157,43 @@ pub struct DirOp {
     pub author: [u8; 32],
     /// The change.
     pub change: Change,
+    /// Signature by `device` (authorship cannot be forged).
+    pub signature: Vec<u8>,
+}
+
+const OP_CONTEXT: &str = "rednet 2026-12 directory op v1";
+
+impl DirOp {
+    /// Creates an operation signed by a device key.
+    #[must_use]
+    pub fn signed(device_key: &[u8; 32], author: [u8; 32], time: u64, change: Change) -> Self {
+        let key = rednet_registry::identity::DeviceKey::from_bytes(*device_key);
+        let mut op = Self {
+            time,
+            device: key.id().0,
+            author,
+            change,
+            signature: Vec::new(),
+        };
+        op.signature = key.sign(OP_CONTEXT, &op.payload()).0;
+        op
+    }
+
+    fn payload(&self) -> Vec<u8> {
+        postcard::to_stdvec(&(self.time, &self.device, &self.author, &self.change))
+            .unwrap_or_default()
+    }
+
+    /// Whether the signature is by `device`.
+    #[must_use]
+    pub fn is_signed(&self) -> bool {
+        rednet_registry::identity::verify_device(
+            rednet_registry::identity::DeviceId(self.device),
+            OP_CONTEXT,
+            &self.payload(),
+            &rednet_registry::identity::Sig(self.signature.clone()),
+        )
+    }
 }
 
 /// A visible directory entry.
@@ -207,8 +255,37 @@ impl DirState {
             .flat_map(|op| match &op.change {
                 Change::Put { replaces, .. } => replaces.clone(),
                 Change::Remove { removes, .. } => removes.clone(),
+                Change::Note { .. } => Vec::new(),
             })
             .collect()
+    }
+
+    /// Only the operations `keep` accepts (invalid signatures, rules of the
+    /// public space).
+    #[must_use]
+    pub fn filtered(&self, keep: impl Fn(&OpId, &DirOp) -> bool) -> Self {
+        Self {
+            ops: self
+                .ops
+                .iter()
+                .filter(|(id, op)| keep(id, op))
+                .map(|(id, op)| (*id, op.clone()))
+                .collect(),
+        }
+    }
+
+    /// Author of an operation.
+    #[must_use]
+    pub fn author_of(&self, op: &OpId) -> Option<[u8; 32]> {
+        self.ops.get(op).map(|o| o.author)
+    }
+
+    /// Every operation, oldest first (the folder's audit log).
+    #[must_use]
+    pub fn history(&self) -> Vec<(OpId, &DirOp)> {
+        let mut all: Vec<(OpId, &DirOp)> = self.ops.iter().map(|(id, op)| (*id, op)).collect();
+        all.sort_by_key(|(id, op)| (op.time, *id));
+        all
     }
 
     /// Live operations for `name`, most recent first.
@@ -236,7 +313,7 @@ impl DirState {
             .values()
             .filter_map(|op| match &op.change {
                 Change::Put { name, .. } => Some(name.as_str()),
-                Change::Remove { .. } => None,
+                Change::Remove { .. } | Change::Note { .. } => None,
             })
             .collect();
         let mut listing = Vec::new();
@@ -322,6 +399,7 @@ impl DirState {
                         empty_removals.push(*id);
                     }
                 }
+                Change::Note { .. } => {}
             }
         }
         dropped.extend(empty_removals.iter().filter_map(|id| self.ops.remove(id)));
@@ -470,6 +548,7 @@ mod tests {
                 entry: file(size),
                 replaces,
             },
+            signature: Vec::new(),
         })
     }
 
@@ -537,6 +616,7 @@ mod tests {
                 name: "tax.pdf".into(),
                 removes: vec![id],
             },
+            signature: Vec::new(),
         });
 
         assert!(dir.list().is_empty());
@@ -584,6 +664,24 @@ mod tests {
             seal(&cap, &DirState::default(), BTreeMap::new()),
             Err(FsError::ReadOnly)
         );
+    }
+
+    #[test]
+    fn signed_operations_cannot_be_attributed_to_someone_else() {
+        let op = DirOp::signed(
+            &[5; 32],
+            [1; 32],
+            10,
+            Change::Note {
+                text: "hello".into(),
+            },
+        );
+        assert!(op.is_signed());
+
+        let mut forged = op;
+        forged.author = [2; 32];
+
+        assert!(!forged.is_signed());
     }
 
     #[test]
