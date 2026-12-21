@@ -23,6 +23,12 @@ async function guard(action, success) {
   }
 }
 
+// Member statuses, as reported by the daemon (e.g. "Leaving { until: … }").
+function statusLabel(raw) {
+  const kind = raw.split(" ")[0];
+  return { Active: "Actif", Pending: "En attente", Leaving: "Départ annoncé", Left: "Parti", Excluded: "Exclu", Purged: "Supprimé" }[kind] ?? raw;
+}
+
 function size(bytes) {
   const units = ["o", "Ko", "Mo", "Go", "To"];
   let i = 0;
@@ -76,14 +82,14 @@ async function refresh() {
   $("#redundancy").textContent = r ? `${r.usable_percent} % utile` : "—";
   $("#tolerance").textContent = r ? `${r.tolerated_losses} pannes tolérées${r.degraded ? " (dégradé)" : ""}` : "";
   $("#stored").textContent = size(status.stored_bytes);
-  $("#hosted").textContent = `${status.hosted_objects} objets d'autres membres`;
+  $("#hosted").textContent = `${status.hosted_objects} objets hébergés`;
   $("#single-admin").hidden = !registry.single_admin_warning;
 
   const members = $("#members tbody");
   members.replaceChildren(
     ...registry.members.map((m) =>
       row(
-        [m.name, m.role === "Admin" ? "Admin" : "Membre", m.status + (m.verification_code ? ` — code ${m.verification_code}` : ""), m.devices.join(", ")],
+        [m.name, m.role === "Admin" ? "Admin" : "Membre", statusLabel(m.status) + (m.verification_code ? ` — code ${m.verification_code}` : ""), m.devices.join(", ")],
         m.verification_code
           ? { label: "Confirmer", run: () => guard(() => call({ cmd: "confirm", user: m.user }), "Membre confirmé").then(refresh) }
           : null,

@@ -3,6 +3,7 @@
   :root { --bg: #14171c; --card: #1d2128; --text: #e7eaf0; --muted: #98a2b3; --line: #2c323c; }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; display: flex; min-height: 100vh; font: 14px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text); }
 nav { width: 190px; padding: 16px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; }
 nav h1 { color: var(--accent); font-size: 22px; margin: 0 0 16px; }
