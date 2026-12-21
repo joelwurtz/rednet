@@ -200,6 +200,7 @@ impl Sim {
             node: id,
             domain: FailureDomain::new(domain),
             reliable,
+            away_until: 0,
         };
         let node = self.fresh_node(id);
         self.nodes.insert(
@@ -445,6 +446,14 @@ impl Sim {
     pub fn set_reliable(&mut self, node: NodeId, reliable: bool) {
         if let Some(n) = self.nodes.get_mut(&node) {
             n.member.reliable = reliable;
+        }
+        self.broadcast_members();
+    }
+
+    /// Announces that `node` is away until `until` (holidays).
+    pub fn set_away(&mut self, node: NodeId, until: Time) {
+        if let Some(n) = self.nodes.get_mut(&node) {
+            n.member.away_until = until;
         }
         self.broadcast_members();
     }

@@ -112,6 +112,10 @@ pub struct Member {
     pub domain: FailureDomain,
     /// Whether it is a reliable (storage) node, as opposed to a client.
     pub reliable: bool,
+    /// End of an announced absence (0: none). While away, the node is
+    /// neither repaired nor measured; it is declared dead only once
+    /// `dead_after` has elapsed past this time.
+    pub away_until: Time,
 }
 
 /// Something the node's user should know.
@@ -816,7 +820,11 @@ impl<S: Store> Node<S> {
             let window = self.config.uptime_window;
             let now = self.now;
             for node in others {
-                if let Some(peer) = self.peers.get_mut(&node) {
+                // An announced absence does not count against uptime.
+                let away = self.is_away(node);
+                if let Some(peer) = self.peers.get_mut(&node)
+                    && !away
+                {
                     peer.probes.entry(bucket).or_default().0 += 1;
                     peer.probes.retain(|b, _| now.saturating_sub(*b) < window);
                 }
@@ -901,7 +909,22 @@ impl<S: Store> Node<S> {
     }
 
     fn is_dead(&self, node: NodeId) -> bool {
+        // An announced absence postpones the verdict: the delay runs from
+        // the announced return.
+        let away_until = self.members.get(&node).map_or(0, |m| m.away_until);
+        if away_until > 0 {
+            let last_seen = self.peers.get(&node).map_or(0, |p| p.last_seen);
+            let since = self.now.saturating_sub(last_seen.max(away_until));
+            return since >= self.config.dead_after;
+        }
         self.unseen_for(node) >= self.config.dead_after
+    }
+
+    /// Whether `node` is within an announced absence.
+    fn is_away(&self, node: NodeId) -> bool {
+        self.members
+            .get(&node)
+            .is_some_and(|m| self.now < m.away_until)
     }
 
     fn is_suspect(&self, node: NodeId) -> bool {
@@ -1829,6 +1852,25 @@ impl<S: Store> Node<S> {
             >= total
     }
 
+    /// Scheme for the reachable nodes, when the `lost` fragments of
+    /// `located` cannot be rebuilt on other nodes.
+    fn fallback_scheme(&self, located: &Located, lost: &BTreeSet<u16>) -> Option<Scheme> {
+        let fragment_len = located.manifest.fragment_len();
+        let candidates = self.placement_candidates();
+        let spare = candidates
+            .iter()
+            .filter(|c| {
+                c.free_bytes >= fragment_len && !located.placement.holders.contains(&c.node)
+            })
+            .count();
+        if spare >= lost.len() {
+            return None;
+        }
+        let reachable = u16::try_from(candidates.len()).unwrap_or(u16::MAX);
+        let scheme = self.config.policy.plan(reachable).ok()?.scheme();
+        (scheme != located.manifest.scheme() && self.can_host(located, scheme)).then_some(scheme)
+    }
+
     fn shed_excess(&mut self) {
         if self.store.used_bytes() <= self.config.capacity_bytes
             || self.repairs.len() >= self.config.max_concurrent_repairs
@@ -1950,7 +1992,12 @@ impl<S: Store> Node<S> {
                 {
                     RepairKind::Reencode { scheme }
                 }
-                _ if !lost.is_empty() => RepairKind::Rebuild { lost },
+                _ if !lost.is_empty() => match self.fallback_scheme(&located, &lost) {
+                    // No room to rebuild in place (some nodes are away):
+                    // spread the object over the nodes that can be reached.
+                    Some(scheme) => RepairKind::Reencode { scheme },
+                    None => RepairKind::Rebuild { lost },
+                },
                 _ => continue,
             };
             self.start_repair(located, kind, &good);

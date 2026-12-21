@@ -706,3 +706,112 @@ async fn the_control_channel_exposes_the_tree() {
         Err(rednet_fs::FsError::NotFound)
     );
 }
+
+/// `count` daemons in one registry, each a storage node in its own home.
+async fn family(dirs: &[tempfile::TempDir]) -> Vec<Daemon> {
+    let mut daemons = Vec::new();
+    for dir in dirs {
+        daemons.push(daemon(dir.path()).await);
+    }
+    ok(
+        &daemons[0],
+        Request::Create {
+            registry: "famille".into(),
+            user: "Alice".into(),
+            device: "NAS".into(),
+        },
+    )
+    .await;
+    for (i, member) in daemons.iter().enumerate().skip(1) {
+        let invite = ok(
+            &daemons[0],
+            Request::Invite {
+                admin: false,
+                confirm: false,
+                valid_hours: 1,
+            },
+        )
+        .await;
+        ok(
+            member,
+            Request::Join {
+                link: invite["link"].as_str().expect("link").to_owned(),
+                user: format!("member{i}"),
+                device: "PC".into(),
+            },
+        )
+        .await;
+        eventually("member joins", async || members(member).await == i + 1).await;
+    }
+    for (i, d) in daemons.iter().enumerate() {
+        ok(
+            d,
+            Request::RegisterNode {
+                domain: format!("maison-{i}"),
+                capacity_bytes: 1 << 30,
+            },
+        )
+        .await;
+    }
+    for d in &daemons {
+        eventually("every node knows every storage node", async || {
+            storage_nodes(d).await == dirs.len()
+        })
+        .await;
+    }
+    daemons
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_nodes_announce_their_absences() {
+    let dirs: Vec<tempfile::TempDir> = (0..4).map(|_| tempfile::tempdir().expect("tmp")).collect();
+    let daemons = family(&dirs).await;
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    )
+    .expect("time");
+    let week = 7 * 24 * 3_600_000;
+
+    // Four nodes tolerate two losses: one may be away at a time.
+    ok(
+        &daemons[1],
+        Request::AnnounceAbsence {
+            from: None,
+            until: now + week,
+        },
+    )
+    .await;
+    eventually("everyone sees the absence", async || {
+        ok(&daemons[2], Request::Status).await["registry"]["absences"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1)
+    })
+    .await;
+    let status = ok(&daemons[1], Request::Status).await;
+    assert_eq!(status["registry"]["tolerated_absences"], 1);
+    assert_eq!(status["registry"]["absences"][0]["mine"], true);
+    assert_eq!(status["registry"]["absences"][0]["approved"], true);
+
+    // A second simultaneous absence is refused, with the reason.
+    let refused = daemons[2]
+        .request(Request::AnnounceAbsence {
+            from: None,
+            until: now + week,
+        })
+        .await
+        .expect_err("second absence");
+    assert!(
+        refused.to_string().contains("too many storage nodes away"),
+        "{refused}"
+    );
+    let absences = ok(&daemons[2], Request::Status).await["registry"]["absences"].clone();
+    assert_eq!(absences.as_array().map(Vec::len), Some(1), "{absences}");
+
+    // Back early.
+    ok(&daemons[1], Request::EndAbsence { absence: None }).await;
+    let absences = ok(&daemons[1], Request::Status).await["registry"]["absences"].clone();
+    assert_eq!(absences.as_array().map(Vec::len), Some(0), "{absences}");
+}

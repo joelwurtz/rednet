@@ -658,3 +658,141 @@ fn a_device_cannot_attach_itself_to_someone_else() {
             .contains_key(&device.id())
     );
 }
+
+/// Alice plus `others` members, each with one storage node in their own home.
+fn with_nodes(others: u8) -> (OpLog, Person, Vec<Person>) {
+    let (mut log, alice) = founded();
+    let people: Vec<Person> = (0..others).map(|i| Person::new(10 + i)).collect();
+    for (i, p) in people.iter().enumerate() {
+        invite(&mut log, &alice, p, Role::User, false, T0 + i as u64 * 10);
+    }
+    for (i, p) in std::iter::once(&alice).chain(&people).enumerate() {
+        log.append(
+            &p.device,
+            T0 + 1_000 + i as u64,
+            Body::RegisterNode {
+                device: p.device.id(),
+                domain: format!("home-{i}"),
+                capacity_bytes: 1 << 40,
+            },
+        );
+    }
+    (log, alice, people)
+}
+
+fn away(log: &mut OpLog, who: &Person, from: u64, until: u64) -> rednet_registry::op::OpHash {
+    log.append(
+        &who.device,
+        T0 + 2_000,
+        Body::AnnounceAbsence {
+            device: who.device.id(),
+            from,
+            until,
+        },
+    )
+    .hash()
+}
+
+#[test]
+fn a_short_absence_applies_without_approval() {
+    let (mut log, alice, _) = with_nodes(4);
+    let (from, until) = (T0 + DAY, T0 + 8 * DAY);
+
+    away(&mut log, &alice, from, until);
+
+    let device = alice.device.id();
+    assert_eq!(
+        log.state(T0 + HOUR)
+            .expect("state")
+            .away_until(device, T0 + HOUR),
+        None
+    );
+    let state = log.state(T0 + 2 * DAY).expect("state");
+    assert_eq!(state.away_until(device, T0 + 2 * DAY), Some(until));
+    assert_eq!(state.away_until(device, T0 + 9 * DAY), None);
+}
+
+#[test]
+fn a_long_absence_waits_for_another_admin() {
+    let (mut log, alice, people) = with_nodes(4);
+    let bob = &people[0];
+    log.append(
+        &alice.device,
+        T0 + 1_500,
+        Body::SetRole {
+            user: bob.id(),
+            role: Role::Admin,
+        },
+    );
+    let (from, until) = (T0 + DAY, T0 + 30 * DAY);
+    let absence = away(&mut log, &alice, from, until);
+    let device = alice.device.id();
+
+    // Alice cannot approve her own absence while another admin exists.
+    log.append(&alice.device, T0 + 3_000, Body::ApproveAbsence { absence });
+    let state = log.state(T0 + 2 * DAY).expect("state");
+    assert_eq!(state.away_until(device, T0 + 2 * DAY), None);
+    assert!(state.absences[&absence].needs_approval());
+
+    log.append(&bob.device, T0 + 4_000, Body::ApproveAbsence { absence });
+    let state = log.state(T0 + 2 * DAY).expect("state");
+    assert_eq!(state.away_until(device, T0 + 2 * DAY), Some(until));
+}
+
+#[test]
+fn an_absence_longer_than_the_maximum_is_refused() {
+    let (mut log, alice, _) = with_nodes(4);
+
+    let absence = away(&mut log, &alice, T0 + DAY, T0 + 100 * DAY);
+
+    let state = log.state(T0 + 2 * DAY).expect("state");
+    assert!(!state.absences.contains_key(&absence));
+    assert!(state.rejected.iter().any(|(h, _)| *h == absence));
+}
+
+#[test]
+fn too_many_simultaneous_absences_are_refused() {
+    // Five storage nodes tolerate two losses: one may be away, keeping a
+    // spare for a real failure.
+    let (mut log, alice, people) = with_nodes(4);
+    let first = away(&mut log, &alice, T0 + DAY, T0 + 8 * DAY);
+    let overlapping = away(&mut log, &people[0], T0 + 5 * DAY, T0 + 12 * DAY);
+    let later = away(&mut log, &people[1], T0 + 9 * DAY, T0 + 12 * DAY);
+
+    let state = log.state(T0 + 2 * DAY).expect("state");
+    assert!(state.absences.contains_key(&first));
+    assert!(
+        state.absences.contains_key(&later),
+        "no overlap with the first"
+    );
+    assert!(!state.absences.contains_key(&overlapping));
+    assert!(state.rejected.iter().any(|(h, _)| *h == overlapping));
+}
+
+#[test]
+fn an_absence_can_end_early_and_only_the_owner_announces_it() {
+    let (mut log, alice, people) = with_nodes(4);
+    let device = alice.device.id();
+
+    // Bob cannot send Alice's node on holidays.
+    log.append(
+        &people[0].device,
+        T0 + 1_900,
+        Body::AnnounceAbsence {
+            device,
+            from: T0 + DAY,
+            until: T0 + 5 * DAY,
+        },
+    );
+    assert_eq!(
+        log.state(T0 + 2 * DAY)
+            .expect("state")
+            .away_until(device, T0 + 2 * DAY),
+        None
+    );
+
+    let absence = away(&mut log, &alice, T0 + DAY, T0 + 5 * DAY);
+    log.append(&alice.device, T0 + 3 * DAY, Body::EndAbsence { absence });
+    let state = log.state(T0 + 4 * DAY).expect("state");
+    assert_eq!(state.away_until(device, T0 + 4 * DAY), None);
+}

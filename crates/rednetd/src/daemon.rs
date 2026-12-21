@@ -150,6 +150,26 @@ pub enum Request {
         /// New settings.
         params: Params,
     },
+    /// Announces that this node will be away (holidays) from `from`
+    /// (default: now) until `until` (milliseconds since the epoch).
+    AnnounceAbsence {
+        /// Start.
+        #[serde(default)]
+        from: Option<u64>,
+        /// Announced return.
+        until: u64,
+    },
+    /// Accepts another member's long absence (admins).
+    ApproveAbsence {
+        /// The announcement (hex).
+        absence: String,
+    },
+    /// Ends an absence: this node is back (or the plan is cancelled).
+    EndAbsence {
+        /// The announcement (hex); default: this node's current absence.
+        #[serde(default)]
+        absence: Option<String>,
+    },
     /// Names the registry's own relays (admins); none means the public
     /// relays. `?token=…` restricts a relay to the registry's nodes.
     SetRelays {
@@ -469,6 +489,7 @@ impl Daemon {
             purge_master: None,
             limits: rednet_net::Limits::default(),
             relays: registry_relays,
+            last_refresh: now_ms(),
         };
         actor.peers.insert(node_id, address.clone());
         actor.refresh();
@@ -646,6 +667,8 @@ struct Actor {
     transport: Transport,
     /// Registry relays the transport currently uses (empty: public relays).
     relays: Vec<String>,
+    /// Last time the registry state was pushed into the node.
+    last_refresh: u64,
     node: Node<DiskStore>,
     log: OpLog,
     persisted: BTreeSet<OpHash>,
@@ -744,6 +767,7 @@ impl Actor {
                     )),
                     // A leaving member's nodes stop storing: their fragments migrate.
                     reliable: storage.is_some() && member.status == Status::Active,
+                    away_until: state.last_return(*device, now_ms()).unwrap_or(0),
                 });
             }
         }
@@ -926,6 +950,11 @@ impl Actor {
 
     fn on_tick(&mut self) {
         let now = now_ms();
+        // Absences start and end with time, not only with new operations.
+        if now.saturating_sub(self.last_refresh) >= 60_000 {
+            self.last_refresh = now;
+            self.refresh();
+        }
         self.node.tick(now);
         use chrono::Timelike;
         let hour = u8::try_from(chrono::Local::now().hour()).unwrap_or(0);
@@ -1858,6 +1887,35 @@ impl Actor {
                 user: UserId(hex32(&user)?),
             }),
             Request::SetParams { params } => self.simple(Body::SetParams(params)),
+            Request::AnnounceAbsence { from, until } => {
+                let device = self.device().id();
+                self.simple(Body::AnnounceAbsence {
+                    device,
+                    from: from.unwrap_or_else(now_ms),
+                    until,
+                })
+            }
+            Request::ApproveAbsence { absence } => self.simple(Body::ApproveAbsence {
+                absence: OpHash(hex32(&absence)?),
+            }),
+            Request::EndAbsence { absence } => {
+                let absence = match absence {
+                    Some(hex) => OpHash(hex32(&hex)?),
+                    None => {
+                        let state = self.state().ok_or_else(|| anyhow!("not in a registry"))?;
+                        let me = self.device().id();
+                        let now = now_ms();
+                        *state
+                            .absences
+                            .iter()
+                            .filter(|(_, a)| a.device == me && now < a.until)
+                            .min_by_key(|(_, a)| a.from)
+                            .ok_or_else(|| anyhow!("this node has no absence planned"))?
+                            .0
+                    }
+                };
+                self.simple(Body::EndAbsence { absence })
+            }
             Request::SetRelays { relays } => {
                 for relay in &relays {
                     // ',' and '#' separate relays in invitation links.
@@ -2125,6 +2183,18 @@ impl Actor {
             "pending": pending,
             "single_admin_warning": state.has_single_admin(),
             "relays": state.params.relays,
+            "tolerated_absences": state.tolerated_absences(),
+            "absences": state.absences.iter().filter(|(_, a)| now_ms() < a.until).map(|(op, a)| json!({
+                "op": hex::encode(op.0),
+                "device": hex::encode(a.device.0),
+                "domain": state.nodes.get(&a.device).map(|n| n.domain.clone()),
+                "owner": hex::encode(a.owner.0),
+                "owner_name": state.members.get(&a.owner).map(|m| m.profile.name.clone()),
+                "mine": a.device == self.device().id(),
+                "from": a.from,
+                "until": a.until,
+                "approved": a.approved,
+            })).collect::<Vec<_>>(),
             "redundancy": plan.map(|p| json!({
                 "scheme": format!("{:?}", p.scheme()),
                 "tolerated_losses": p.tolerated_losses(),

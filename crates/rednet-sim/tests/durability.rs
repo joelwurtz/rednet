@@ -354,3 +354,98 @@ fn reducing_a_node_s_capacity_moves_its_excess_elsewhere() {
         assert!(sim.fully_healthy(object), "seed {}", sim.seed());
     }
 }
+
+#[test]
+fn announced_absence_does_not_trigger_repair() {
+    let (mut sim, nodes) = registry(30, 10);
+    let object = sim.put(nodes[0], &photo(30));
+    let away = sim.holders(object)[1];
+
+    // Away five times longer than the delay after which a node is dead.
+    let until = sim.now() + 300_000;
+    sim.set_away(away, until);
+    sim.crash(away);
+    sim.run_for(250_000);
+    sim.restart(away);
+    sim.run_for(30_000);
+
+    assert!(
+        !sim.events()
+            .iter()
+            .any(|(_, e)| matches!(e, Event::Repaired { .. } | Event::Reencoded { .. })),
+        "seed {}: an announced absence must not be repaired",
+        sim.seed()
+    );
+    assert!(sim.fully_healthy(object), "seed {}", sim.seed());
+}
+
+#[test]
+fn failures_during_an_absence_are_still_survived_and_repaired() {
+    let (mut sim, nodes) = registry(31, 10);
+    let client = nodes[0];
+    let objects: Vec<_> = (0..4).map(|i| sim.put(client, &photo(i))).collect();
+    let holders: Vec<_> = sim
+        .holders(objects[0])
+        .into_iter()
+        .filter(|n| *n != client)
+        .collect();
+
+    // One holder is away; two others die for good meanwhile.
+    sim.set_away(holders[0], sim.now() + 10_000_000);
+    sim.crash(holders[0]);
+    sim.crash(holders[1]);
+    sim.crash(holders[2]);
+    sim.run_for(200_000);
+    for object in &objects {
+        assert!(sim.readable(*object), "seed {}: data lost", sim.seed());
+        assert_eq!(sim.get(client, *object).map(|_| ()), Some(()));
+    }
+
+    // The dead were replaced: one more permanent failure is survived.
+    let more = sim
+        .holders(objects[0])
+        .into_iter()
+        .find(|n| *n != client && !holders[..3].contains(n))
+        .expect("holder");
+    sim.crash(more);
+    for object in &objects {
+        assert!(sim.readable(*object), "seed {}: data lost", sim.seed());
+    }
+}
+
+#[test]
+fn a_node_that_does_not_come_back_is_replaced_after_its_absence() {
+    let (mut sim, nodes) = registry(32, 10);
+    let object = sim.put(nodes[0], &photo(32));
+    let away = sim.holders(object)[1];
+
+    let until = sim.now() + 100_000;
+    sim.set_away(away, until);
+    sim.crash(away);
+    sim.run_for(130_000); // back for 30 s, not yet dead
+    assert!(sim.holders(object).contains(&away));
+    sim.run_for(120_000); // now dead: replaced
+
+    assert!(!sim.holders(object).contains(&away), "seed {}", sim.seed());
+    assert!(sim.fully_healthy(object), "seed {}", sim.seed());
+}
+
+#[test]
+fn an_absence_does_not_lower_measured_uptime() {
+    let (mut sim, nodes) = registry(33, 8);
+    let away = nodes[3];
+    sim.run_for(300_000);
+
+    sim.set_away(away, sim.now() + 250_000);
+    sim.crash(away);
+    sim.run_for(250_000);
+    sim.restart(away);
+    sim.run_for(30_000);
+
+    assert!(
+        sim.uptime(nodes[0], away).is_some_and(|u| u >= 90),
+        "seed {}: uptime {:?}",
+        sim.seed(),
+        sim.uptime(nodes[0], away)
+    );
+}

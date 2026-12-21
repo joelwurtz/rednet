@@ -211,6 +211,26 @@ pub enum Body {
         /// One sealed share per holder.
         shares: Vec<SealedShare>,
     },
+    /// Announces that one of the author's storage nodes will be away
+    /// (holidays): it is neither repaired nor measured meanwhile.
+    AnnounceAbsence {
+        /// The storage node.
+        device: DeviceId,
+        /// Start of the absence.
+        from: Time,
+        /// Announced return.
+        until: Time,
+    },
+    /// Accepts a long absence (another admin).
+    ApproveAbsence {
+        /// The `AnnounceAbsence` operation.
+        absence: OpHash,
+    },
+    /// Ends or cancels an absence (the node is back).
+    EndAbsence {
+        /// The `AnnounceAbsence` operation.
+        absence: OpHash,
+    },
 }
 
 /// An operation before signing.

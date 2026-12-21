@@ -114,6 +114,16 @@ Chaque nœud déclare un **domaine de panne** (ex. `maison-dupont`). Le placemen
 - **Réduction** de l'espace fourni : migration progressive des fragments en trop ; refusée si l'usage actuel du membre dépasse le nouveau quota. Mise en œuvre : le nœud qui déborde pilote lui-même la réparation de ses fragments (un objet par passage) ; s'il n'existe aucun nœud libre (chaque objet occupe déjà tous les nœuds), l'objet est réencodé sur un nœud de moins. Un réencodage vers davantage de nœuds n'est lancé que si assez de nœuds ont la place de recevoir les fragments, ce qui évite les allers-retours.
 - Les limites de bande passante sont un seau à jetons dans le transport (envoi et réception), réglées par appareil (`rednet bandwidth`), avec une plage horaire locale sans limite.
 
+### 5.4 Absences annoncées
+
+Un PC de maison souvent allumé peut être un nœud de stockage, à condition d'annoncer ses longues absences (vacances) : `rednet away --until <date>`, `rednet back` au retour.
+
+- Pendant une absence acceptée, le nœud n'est **ni réparé ni mesuré** : ses sondes manquées ne comptent pas dans sa disponibilité, et il n'est déclaré mort qu'une fois le délai habituel (7 jours) écoulé **après la date de retour annoncée**.
+- La **réparation urgente** reste active : si un objet tombe à `k` hébergeurs joignables, les fragments du nœud absent sont reconstruits ailleurs. Si des fragments sont perdus et qu'il n'y a plus de nœud libre pour les reconstruire (les autres étant absents ou déjà hébergeurs), l'objet est réencodé sur les nœuds joignables ; il est réélargi au retour.
+- **Validité du réseau** : une absence n'est acceptée que si le nombre de nœuds absents en même temps reste **inférieur d'au moins un** aux pertes tolérées par la redondance (une marge pour une vraie panne). Au-delà, elle est refusée avec la raison.
+- Jusqu'à **14 jours**, l'annonce suffit. Au-delà (60 jours au plus), un **admin** doit l'accepter (un autre admin que le propriétaire s'il y en a plusieurs) ; d'ici là elle n'a pas d'effet.
+- Opérations du registre : `AnnounceAbsence`, `ApproveAbsence`, `EndAbsence` (ajoutées en fin d'énumération : les anciennes opérations se lisent toujours).
+
 ## 6. Stockage
 
 ### 6.1 Pipeline d'écriture

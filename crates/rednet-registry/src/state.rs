@@ -113,6 +113,39 @@ pub struct Delegation {
     pub bytes: u64,
 }
 
+/// Absences up to this long need no approval.
+pub const ABSENCE_FREE_DAYS: u64 = 14;
+/// Longest absence that can be announced.
+pub const ABSENCE_MAX_DAYS: u64 = 60;
+const DAY_MS: Time = 24 * 3_600_000;
+
+/// An announced absence of a storage node (`docs/design.md` §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Absence {
+    /// The storage node.
+    pub device: DeviceId,
+    /// Its owner.
+    pub owner: UserId,
+    /// Start.
+    pub from: Time,
+    /// Announced return.
+    pub until: Time,
+    /// In effect (short, or accepted by an admin).
+    pub approved: bool,
+}
+
+impl Absence {
+    /// Whether it still waits for an admin.
+    #[must_use]
+    pub fn needs_approval(&self) -> bool {
+        !self.approved
+    }
+
+    fn overlaps(&self, from: Time, until: Time) -> bool {
+        self.from < until && from < self.until
+    }
+}
+
 /// A delayed destructive action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Destructive {
@@ -195,6 +228,8 @@ pub struct State {
     pub recovery: BTreeMap<UserId, Recovery>,
     /// Sealed messages, oldest first.
     pub mails: Vec<Mail>,
+    /// Announced absences of storage nodes.
+    pub absences: BTreeMap<OpHash, Absence>,
     /// Applied operations, in order.
     pub audit: Vec<AuditEntry>,
     /// Operations that were ignored, with the reason.
@@ -227,6 +262,65 @@ impl State {
             .copied()
             .filter(|u| self.is_admin(*u))
             .collect()
+    }
+
+    /// End of the absence `device` is in at `now`, if any.
+    #[must_use]
+    pub fn away_until(&self, device: DeviceId, now: Time) -> Option<Time> {
+        self.absences
+            .values()
+            .filter(|a| a.approved && a.device == device && a.from <= now && now < a.until)
+            .map(|a| a.until)
+            .max()
+    }
+
+    /// End of the latest accepted absence of `device` that started by
+    /// `now` (possibly over): a node is declared dead only once the usual
+    /// delay has elapsed past its announced return.
+    #[must_use]
+    pub fn last_return(&self, device: DeviceId, now: Time) -> Option<Time> {
+        self.absences
+            .values()
+            .filter(|a| a.approved && a.device == device && a.from <= now)
+            .map(|a| a.until)
+            .max()
+    }
+
+    /// How many storage nodes may be away at the same time: one less than
+    /// the losses the redundancy tolerates, keeping a spare for a real
+    /// failure.
+    #[must_use]
+    pub fn tolerated_absences(&self) -> usize {
+        let nodes = self
+            .nodes
+            .values()
+            .filter(|n| {
+                self.members
+                    .get(&n.owner)
+                    .is_some_and(|m| m.status == Status::Active)
+            })
+            .count();
+        rednet_core::redundancy::RedundancyPolicy::new(
+            self.params.tolerated_loss_percent,
+            self.params.min_tolerated_losses,
+        )
+        .ok()
+        .and_then(|policy| policy.plan(u16::try_from(nodes).unwrap_or(u16::MAX)).ok())
+        .map_or(0, |plan| {
+            usize::from(plan.tolerated_losses()).saturating_sub(1)
+        })
+    }
+
+    /// Whether `device` may be away from `from` to `until` given the
+    /// absences already in effect.
+    fn absence_fits(&self, device: DeviceId, from: Time, until: Time) -> bool {
+        let others: BTreeSet<DeviceId> = self
+            .absences
+            .values()
+            .filter(|a| a.approved && a.device != device && a.overlaps(from, until))
+            .map(|a| a.device)
+            .collect();
+        others.len() < self.tolerated_absences()
     }
 
     /// Whether the registry should warn that it has a single admin.
@@ -442,6 +536,7 @@ fn fold_once(
             pending: BTreeMap::new(),
             recovery: BTreeMap::new(),
             mails: Vec::new(),
+            absences: BTreeMap::new(),
             audit: vec![AuditEntry {
                 op: *genesis,
                 time: times[genesis],
@@ -800,6 +895,71 @@ impl Folder<'_> {
                     sealed: sealed.clone(),
                 });
                 "sealed message sent".to_owned()
+            }
+            Body::AnnounceAbsence {
+                device,
+                from,
+                until,
+            } => {
+                if self.state.nodes.get(device).map(|n| n.owner) != Some(author) {
+                    return Err("only the owner of a storage node announces its absence");
+                }
+                if until <= from || *until <= time {
+                    return Err("absence ends before it starts");
+                }
+                let days = (until - from).div_ceil(DAY_MS);
+                if days > ABSENCE_MAX_DAYS {
+                    return Err("absence too long");
+                }
+                let approved = days <= ABSENCE_FREE_DAYS;
+                if approved && !self.state.absence_fits(*device, *from, *until) {
+                    return Err("too many storage nodes away at the same time");
+                }
+                self.state.absences.insert(
+                    hash,
+                    Absence {
+                        device: *device,
+                        owner: author,
+                        from: *from,
+                        until: *until,
+                        approved,
+                    },
+                );
+                if approved {
+                    format!("storage node away for {days} days")
+                } else {
+                    format!("storage node away for {days} days, waiting for an admin")
+                }
+            }
+            Body::ApproveAbsence { absence } => {
+                let found = *self.state.absences.get(absence).ok_or("unknown absence")?;
+                if !admin {
+                    return Err("only admins accept long absences");
+                }
+                if found.owner == author && self.state.admins().len() > 1 {
+                    return Err("another admin must accept this absence");
+                }
+                if found.approved {
+                    return Err("absence already accepted");
+                }
+                if !self
+                    .state
+                    .absence_fits(found.device, found.from, found.until)
+                {
+                    return Err("too many storage nodes away at the same time");
+                }
+                if let Some(a) = self.state.absences.get_mut(absence) {
+                    a.approved = true;
+                }
+                "long absence accepted".to_owned()
+            }
+            Body::EndAbsence { absence } => {
+                let found = self.state.absences.get(absence).ok_or("unknown absence")?;
+                if found.owner != author && !admin {
+                    return Err("only the owner or an admin ends an absence");
+                }
+                self.state.absences.remove(absence);
+                "absence ended".to_owned()
             }
             Body::SetRecovery { threshold, shares } => {
                 if *threshold == 0 || usize::from(*threshold) > shares.len() {

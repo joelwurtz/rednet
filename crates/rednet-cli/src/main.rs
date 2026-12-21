@@ -105,6 +105,23 @@ enum Command {
     },
     /// Stops storing data for the registry on this device.
     Retire,
+    /// Announces that this storage node will be away (holidays); up to 14
+    /// days needs no approval, longer needs an admin (at most 60 days).
+    Away {
+        /// Announced return, e.g. 2027-01-10.
+        #[arg(long)]
+        until: String,
+        /// Start, e.g. 2026-12-24 (default: now).
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// This storage node is back (ends its current absence).
+    Back,
+    /// Accepts another member's long absence (admins; see `status`).
+    ApproveAbsence {
+        /// The announcement (see `status`, registry.absences).
+        absence: String,
+    },
     /// Revokes one of your devices (asks for your recovery phrase).
     RevokeDevice {
         /// Device id.
@@ -341,6 +358,14 @@ fn request(command: Command) -> anyhow::Result<Value> {
             json!({ "cmd": "register_node", "domain": domain, "capacity_bytes": parse_size(&capacity)? })
         }
         Command::Retire => json!({ "cmd": "retire_node" }),
+        Command::Away { until, from } => {
+            let from = from.as_deref().map(local_midnight).transpose()?;
+            json!({ "cmd": "announce_absence", "from": from, "until": local_midnight(&until)? })
+        }
+        Command::Back => json!({ "cmd": "end_absence" }),
+        Command::ApproveAbsence { absence } => {
+            json!({ "cmd": "approve_absence", "absence": absence })
+        }
         Command::RevokeDevice { device } => {
             json!({ "cmd": "revoke_device", "device": device, "mnemonic": ask_mnemonic()? })
         }
@@ -483,6 +508,22 @@ fn mount_in_session(dir: &std::path::Path, mountpoint: &std::path::Path) -> anyh
     runtime.block_on(tokio::signal::ctrl_c())?;
     drop(mount);
     Ok(())
+}
+
+/// Milliseconds since the epoch at local midnight of `date` (YYYY-MM-DD).
+fn local_midnight(date: &str) -> anyhow::Result<u64> {
+    use chrono::TimeZone;
+    let parts: Vec<&str> = date.split('-').collect();
+    let [year, month, day] = parts.as_slice() else {
+        anyhow::bail!("expected a date like 2027-01-10, got {date}");
+    };
+    let date = chrono::NaiveDate::from_ymd_opt(year.parse()?, month.parse()?, day.parse()?)
+        .ok_or_else(|| anyhow::anyhow!("no such date: {date}"))?;
+    let midnight = chrono::Local
+        .from_local_datetime(&date.and_time(chrono::NaiveTime::MIN))
+        .earliest()
+        .ok_or_else(|| anyhow::anyhow!("no local midnight on {date}"))?;
+    Ok(u64::try_from(midnight.timestamp_millis())?)
 }
 
 fn main() -> anyhow::Result<()> {
