@@ -176,12 +176,21 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         account_name: None, // LocalSystem
         account_password: None,
     };
-    let service =
-        manager.create_service(&info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS;
+    // An update finds the service already there: refresh it instead.
+    let service = match manager.open_service(SERVICE_NAME, access) {
+        Ok(existing) => {
+            existing.change_config(&info)?;
+            existing
+        }
+        Err(_) => manager.create_service(&info, access)?,
+    };
     service.set_description(
         "Stores encrypted fragments for your rednet registry and keeps your files available.",
     )?;
-    service.start::<&str>(&[])?;
+    if service.query_status()?.current_state == ServiceState::Stopped {
+        service.start::<&str>(&[])?;
+    }
     Ok(())
 }
 
