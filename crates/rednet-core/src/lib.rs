@@ -6,4 +6,6 @@
 pub mod chunking;
 pub mod format;
 pub mod object;
+pub mod placement;
+pub mod proof;
 pub mod redundancy;

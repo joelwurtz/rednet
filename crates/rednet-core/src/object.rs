@@ -61,7 +61,15 @@ impl RegistryId {
 pub struct Digest(pub(crate) [u8; 32]);
 
 impl Digest {
-    fn of(bytes: &[u8]) -> Self {
+    /// Wraps a raw digest.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Digest of `bytes`.
+    #[must_use]
+    pub fn of(bytes: &[u8]) -> Self {
         Self(*blake3::hash(bytes).as_bytes())
     }
 
@@ -100,6 +108,18 @@ impl Manifest {
     #[must_use]
     pub fn scheme(&self) -> Scheme {
         self.scheme
+    }
+
+    /// Size in bytes of each of this object's fragments.
+    #[must_use]
+    pub fn fragment_len(&self) -> u64 {
+        match self.scheme {
+            Scheme::Replication { .. } => self.sealed_len,
+            Scheme::ErasureCoding { data, .. } => {
+                let sealed_len = usize::try_from(self.sealed_len).unwrap_or(usize::MAX);
+                shard_len(sealed_len, usize::from(data)) as u64
+            }
+        }
     }
 
     /// Whether `fragment` is one of this object's fragments, unaltered.
@@ -183,16 +203,7 @@ pub fn encode(
     let shards = split(&sealed, scheme)?;
     let id = Digest::of(&sealed);
     let fragment_digests = shards.iter().map(|shard| Digest::of(shard)).collect();
-    let fragments = shards
-        .into_iter()
-        .zip(0u16..)
-        .map(|(bytes, index)| Fragment {
-            registry,
-            object: id,
-            index,
-            bytes,
-        })
-        .collect();
+    let fragments = into_fragments(registry, id, shards);
     let manifest = Manifest {
         registry,
         id,
@@ -214,6 +225,60 @@ pub fn decode(
     fragments: &[Fragment],
     key: &ObjectKey,
 ) -> Result<Vec<u8>, DecodeError> {
+    let sealed = unseal_bytes(manifest, fragments)?;
+    open(manifest.registry, &sealed, key)
+}
+
+/// Rebuilds every fragment of an object from any sufficient subset, without
+/// the object key: fragments hold already-encrypted bytes. This is how hosts
+/// repair objects whose owner is offline (`docs/design.md` §6.5).
+///
+/// # Errors
+///
+/// Fails if the fragments cannot rebuild the object.
+pub fn rebuild(manifest: &Manifest, fragments: &[Fragment]) -> Result<Vec<Fragment>, DecodeError> {
+    let sealed = unseal_bytes(manifest, fragments)?;
+    let shards = split(&sealed, manifest.scheme).map_err(|_| DecodeError::Corrupted)?;
+    let rebuilt = into_fragments(manifest.registry, manifest.id, shards);
+    if rebuilt.iter().all(|f| manifest.is_intact(f)) {
+        Ok(rebuilt)
+    } else {
+        Err(DecodeError::Corrupted)
+    }
+}
+
+/// Re-encodes an object with another redundancy scheme, without the object
+/// key. The object keeps its identifier; only its fragments change.
+///
+/// # Errors
+///
+/// Fails if the fragments cannot rebuild the object or the new scheme is
+/// invalid.
+pub fn reencode(
+    manifest: &Manifest,
+    fragments: &[Fragment],
+    scheme: Scheme,
+) -> Result<(Manifest, Vec<Fragment>), ReencodeError> {
+    if !scheme.is_valid() {
+        return Err(ReencodeError::Encode(EncodeError::UnsupportedScheme(
+            scheme,
+        )));
+    }
+    let sealed = unseal_bytes(manifest, fragments)?;
+    let shards = split(&sealed, scheme)?;
+    let fragment_digests = shards.iter().map(|shard| Digest::of(shard)).collect();
+    let fragments = into_fragments(manifest.registry, manifest.id, shards);
+    let manifest = Manifest {
+        scheme,
+        fragment_digests,
+        ..manifest.clone()
+    };
+    Ok((manifest, fragments))
+}
+
+/// Joins intact fragments back into the sealed bytes and checks them against
+/// the object identifier.
+fn unseal_bytes(manifest: &Manifest, fragments: &[Fragment]) -> Result<Vec<u8>, DecodeError> {
     let sealed_len = usize::try_from(manifest.sealed_len).map_err(|_| DecodeError::Corrupted)?;
     let intact: Vec<&Fragment> = fragments.iter().filter(|f| manifest.is_intact(f)).collect();
     let mut sealed = join(manifest.scheme, &intact)?;
@@ -221,7 +286,23 @@ pub fn decode(
         return Err(DecodeError::Corrupted);
     }
     sealed.truncate(sealed_len);
-    open(manifest.registry, &sealed, key)
+    if Digest::of(&sealed) != manifest.id {
+        return Err(DecodeError::Corrupted);
+    }
+    Ok(sealed)
+}
+
+fn into_fragments(registry: RegistryId, object: Digest, shards: Vec<Vec<u8>>) -> Vec<Fragment> {
+    shards
+        .into_iter()
+        .zip(0u16..)
+        .map(|(bytes, index)| Fragment {
+            registry,
+            object,
+            index,
+            bytes,
+        })
+        .collect()
 }
 
 /// Associated data binding a sealed object to its format and registry.
@@ -376,6 +457,17 @@ pub enum EncodeError {
     /// Encryption failed.
     #[error("encryption failed")]
     Encryption,
+}
+
+/// Why an object could not be re-encoded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReencodeError {
+    /// The current fragments cannot rebuild the object.
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+    /// The object cannot be encoded with the new scheme.
+    #[error(transparent)]
+    Encode(#[from] EncodeError),
 }
 
 /// Why an object could not be decoded.
@@ -628,5 +720,72 @@ mod tests {
                 available: 3
             })
         );
+    }
+    #[test]
+    fn host_rebuilds_lost_fragments_without_the_key() {
+        let plaintext = b"scan of passport".repeat(100);
+        let (manifest, fragments) =
+            encode(REGISTRY, &plaintext, &key(), FOUR_OF_SIX).expect("encode");
+
+        let rebuilt = rebuild(&manifest, &fragments[2..]).expect("4 fragments are enough");
+
+        assert_eq!(rebuilt, fragments);
+    }
+
+    #[test]
+    fn host_cannot_rebuild_from_too_few_fragments() {
+        let (manifest, fragments) = encode(REGISTRY, b"x", &key(), FOUR_OF_SIX).expect("encode");
+
+        assert_eq!(
+            rebuild(&manifest, &fragments[3..]),
+            Err(DecodeError::NotEnoughFragments {
+                needed: 4,
+                available: 3
+            })
+        );
+    }
+
+    #[test]
+    fn reencoding_keeps_the_object_and_its_content() {
+        let plaintext = b"budget.ods".repeat(300);
+        let (manifest, fragments) =
+            encode(REGISTRY, &plaintext, &key(), FOUR_OF_SIX).expect("encode");
+        let wider = Scheme::ErasureCoding { data: 7, total: 10 };
+
+        let (reencoded, new_fragments) =
+            reencode(&manifest, &fragments[1..5], wider).expect("reencode");
+
+        assert_eq!(reencoded.id(), manifest.id());
+        assert_eq!(reencoded.scheme(), wider);
+        assert_eq!(new_fragments.len(), 10);
+        assert_eq!(
+            decode(&reencoded, &new_fragments[3..], &key()),
+            Ok(plaintext)
+        );
+    }
+
+    #[test]
+    fn reencoding_to_replication_and_back_round_trips() {
+        let plaintext = b"notes.md".repeat(10);
+        let (manifest, fragments) =
+            encode(REGISTRY, &plaintext, &key(), FOUR_OF_SIX).expect("encode");
+
+        let (copies, copy_fragments) =
+            reencode(&manifest, &fragments, Scheme::Replication { copies: 2 }).expect("to copies");
+        let (back, back_fragments) =
+            reencode(&copies, &copy_fragments[1..], FOUR_OF_SIX).expect("back");
+
+        assert_eq!(back, manifest);
+        assert_eq!(back_fragments, fragments);
+    }
+
+    #[test]
+    fn manifest_knows_the_length_of_its_fragments() {
+        let (manifest, fragments) =
+            encode(REGISTRY, &[5; 1000], &key(), FOUR_OF_SIX).expect("encode");
+
+        for fragment in &fragments {
+            assert_eq!(manifest.fragment_len(), fragment.bytes().len() as u64);
+        }
     }
 }

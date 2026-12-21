@@ -10,6 +10,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+bao = "0.13"
 blake3 = "1.8"
 chacha20poly1305 = "0.11"
 fastcdc = "5.0"
