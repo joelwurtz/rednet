@@ -2,117 +2,39 @@
 <html lang="fr">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>rednet</title>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
 <body>
-  <nav>
-    <h1>rednet</h1>
-    <button data-tab="state" class="active">État</button>
-    <button data-tab="registry">Registre</button>
-    <button data-tab="drive">Disque</button>
-    <button data-tab="settings">Réglages</button>
-  </nav>
-  <main>
-    <p id="banner" hidden></p>
+  <!-- Setup assistant, shown until this computer belongs to a network. -->
+  <div id="wizard" hidden>
+    <div class="wizard-card">
+      <div class="wizard-brand">rednet</div>
+      <ol class="steps" id="wizard-steps"></ol>
+      <div id="wizard-body"></div>
+    </div>
+  </div>
 
-    <section id="state">
-      <div id="no-registry" hidden>
-        <h2>Bienvenue</h2>
-        <p>Cette machine ne fait encore partie d'aucun registre.</p>
-        <button data-goto="registry">Créer ou rejoindre un registre</button>
-      </div>
-      <div id="registry-state" hidden>
-        <h2 id="registry-name"></h2>
-        <div class="cards">
-          <div class="card"><span>Votre quota</span><strong id="quota"></strong><small id="usage"></small></div>
-          <div class="card"><span>Redondance</span><strong id="redundancy"></strong><small id="tolerance"></small></div>
-          <div class="card"><span>Ce nœud stocke</span><strong id="stored"></strong><small id="hosted"></small></div>
-        </div>
-        <p id="single-admin" class="warning" hidden>Ce registre n'a qu'un seul administrateur : nommez-en un second pour éviter tout blocage.</p>
-        <h3>Membres</h3>
-        <table id="members"><thead><tr><th>Nom</th><th>Rôle</th><th>Statut</th><th>Appareils</th><th></th></tr></thead><tbody></tbody></table>
-        <h3>Nœuds de stockage</h3>
-        <table id="nodes"><thead><tr><th>Domaine</th><th>Capacité</th><th>Disponibilité</th><th>Connexion</th><th></th></tr></thead><tbody></tbody></table>
-        <h3>Actions en attente</h3>
-        <table id="pending"><thead><tr><th>Action</th><th>Effective le</th><th></th></tr></thead><tbody></tbody></table>
-      </div>
-    </section>
+  <div id="shell" hidden>
+    <nav id="nav">
+      <div class="brand">rednet</div>
+      <div class="network" id="network-name"></div>
+      <button data-page="home"><span class="icon">⌂</span>Accueil</button>
+      <button data-page="files"><span class="icon">🗀</span>Mes fichiers</button>
+      <button data-page="shares"><span class="icon">⇄</span>Partages</button>
+      <button data-page="members"><span class="icon">☺</span>Membres<span class="badge" id="badge-members" hidden></span></button>
+      <button data-page="storage"><span class="icon">▤</span>Stockage<span class="badge" id="badge-storage" hidden></span></button>
+      <button data-page="security"><span class="icon">⚿</span>Appareils et sécurité</button>
+      <button data-page="settings"><span class="icon">⚙</span>Réglages</button>
+      <button data-page="journal"><span class="icon">☰</span>Journal</button>
+      <div class="nav-foot" id="nav-foot"></div>
+    </nav>
+    <main id="page"></main>
+  </div>
 
-    <section id="registry" hidden>
-      <div id="join-forms">
-        <h2>Créer un registre</h2>
-        <form id="create">
-          <label>Nom du registre <input name="registry" required placeholder="famille"></label>
-          <label>Votre nom <input name="user" required></label>
-          <label>Nom de cette machine <input name="device" required placeholder="PC-salon"></label>
-          <button>Créer</button>
-        </form>
-        <h2>Rejoindre un registre</h2>
-        <form id="join">
-          <label>Lien d'invitation <input name="link" required placeholder="rednet:…"></label>
-          <label>Votre nom <input name="user" required></label>
-          <label>Nom de cette machine <input name="device" required></label>
-          <button>Rejoindre</button>
-        </form>
-      </div>
-      <div id="invite-form" hidden>
-        <h2>Inviter un membre</h2>
-        <form id="invite">
-          <label><input type="checkbox" name="admin"> Administrateur</label>
-          <label><input type="checkbox" name="confirm" checked> Vérifier avec un code</label>
-          <label>Valable (heures) <input name="valid_hours" type="number" value="48" min="1"></label>
-          <button>Créer le lien</button>
-        </form>
-        <pre id="invite-link" hidden></pre>
-      </div>
-      <div id="mnemonic" class="secret" hidden>
-        <h3>Votre phrase de récupération</h3>
-        <p>Notez ces 24 mots et gardez-les hors ligne : c'est le seul moyen de retrouver vos données si vous perdez vos appareils.</p>
-        <pre></pre>
-        <p id="code" hidden></p>
-      </div>
-    </section>
-
-    <section id="drive" hidden>
-      <h2>Disque rednet</h2>
-      <p id="drive-state"></p>
-      <form id="mount">
-        <label>Dossier <input name="path" required></label>
-        <button>Monter</button>
-      </form>
-      <button id="unmount" hidden>Démonter</button>
-      <p id="mac-drive" hidden>Sur macOS, vos fichiers apparaissent dans Finder sous « rednet ». S'ils n'y sont pas, activez « rednet » dans Réglages Système › Général › Ouverture et extensions › Fournisseurs de fichiers.</p>
-    </section>
-
-    <section id="settings" hidden>
-      <h2>Espace donné au registre</h2>
-      <form id="serve">
-        <label>Domaine de panne (votre maison) <input name="domain" required placeholder="maison-dupont"></label>
-        <label>Capacité (Go) <input name="capacity" type="number" min="1" required></label>
-        <button>Enregistrer</button>
-      </form>
-      <h2>Bande passante</h2>
-      <form id="bandwidth">
-        <label>Envoi max (ko/s, vide = illimité) <input name="up" type="number" min="1"></label>
-        <label>Réception max (ko/s) <input name="down" type="number" min="1"></label>
-        <label>Sans limite de (heure) <input name="from" type="number" min="0" max="23"></label>
-        <label>à (heure) <input name="to" type="number" min="0" max="23"></label>
-        <button>Enregistrer</button>
-      </form>
-      <h2>Fichiers</h2>
-      <form id="cache">
-        <label>Taille du cache local (Go) <input name="size" type="number" min="1" value="10"></label>
-        <button>Enregistrer</button>
-      </form>
-      <form id="retention">
-        <label>Garder les anciennes versions (jours) <input name="days" type="number" min="1"></label>
-        <button>Enregistrer</button>
-      </form>
-      <h2>Démarrage</h2>
-      <label><input type="checkbox" id="autostart"> Lancer rednet à l'ouverture de session</label>
-    </section>
-  </main>
+  <div id="modal-root"></div>
+  <div id="toasts"></div>
 </body>
 </html>

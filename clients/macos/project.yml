@@ -19,6 +19,23 @@ targets:
           NSExtensionPointIdentifier: com.apple.fileprovider-nonui
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).FileProviderExtension
           NSExtensionFileProviderSupportsEnumeration: true
+          # Finder's right-click menu on rednet items.
+          NSExtensionFileProviderActions:
+            - NSExtensionFileProviderActionIdentifier: org.rednet.share
+              NSExtensionFileProviderActionName: Partager avec rednet…
+              NSExtensionFileProviderActionActivationRule: "SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.filename != nil ).@count == 1"
+            - NSExtensionFileProviderActionIdentifier: org.rednet.versions
+              NSExtensionFileProviderActionName: Versions précédentes (rednet)…
+              NSExtensionFileProviderActionActivationRule: "SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.filename != nil ).@count == 1"
+            - NSExtensionFileProviderActionIdentifier: org.rednet.history
+              NSExtensionFileProviderActionName: Historique (rednet)…
+              NSExtensionFileProviderActionActivationRule: "SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.filename != nil ).@count == 1"
+            - NSExtensionFileProviderActionIdentifier: org.rednet.offline
+              NSExtensionFileProviderActionName: Toujours garder sur ce Mac (rednet)
+              NSExtensionFileProviderActionActivationRule: "SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.filename != nil ).@count > 0"
+            - NSExtensionFileProviderActionIdentifier: org.rednet.online
+              NSExtensionFileProviderActionName: Ne plus garder hors connexion (rednet)
+              NSExtensionFileProviderActionActivationRule: "SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.filename != nil ).@count > 0"
     entitlements:
       path: RednetFileProvider/RednetFileProvider.entitlements
       properties:

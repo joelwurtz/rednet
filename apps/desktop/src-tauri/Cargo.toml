@@ -16,6 +16,11 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+rednet-fs = { path = "../../../crates/rednet-fs" }
 tokio = { version = "1", features = ["full"] }
 
 [target.'cfg(windows)'.dependencies]
