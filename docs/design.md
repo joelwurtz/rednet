@@ -1,6 +1,6 @@
 # rednet — Document de design
 
-> Statut : v1 implémentée (jalons 1 à 7). Les clients Windows et macOS restent à valider sur leurs systèmes (voir `AGENTS.md`).
+> Statut : v1 implémentée (jalons 1 à 7), clients Windows et macOS testés en VM. En cours : absences annoncées des nœuds, extension de l'espace donné (plusieurs disques et serveurs), app utilisable sans ligne de commande. À valider : réseau réel entre deux maisons, macOS signé (Developer ID) et Apple Silicon.
 > Dernière mise à jour : 2026-12-21
 
 ## 1. Vision
