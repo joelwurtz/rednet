@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::backend::{DaemonBackend, Internal};
-use crate::disk::DiskStore;
+use crate::disk::Disks;
 use rednet_fs::dir::{ChunkRef, DirCap};
 use rednet_fs::share::Grant;
 use rednet_fs::{Charge, Fs, FsError, Members, Owner};
@@ -149,6 +149,19 @@ pub enum Request {
     SetParams {
         /// New settings.
         params: Params,
+    },
+    /// Gives an extra disk (directory) to the registry: the space this
+    /// node gives grows by `capacity_bytes`.
+    AddDisk {
+        /// Directory on that disk.
+        path: String,
+        /// Space given on it.
+        capacity_bytes: u64,
+    },
+    /// Stops using an extra disk; its fragments move to the other disks.
+    RemoveDisk {
+        /// Directory given with `AddDisk`.
+        path: String,
     },
     /// Announces that this node will be away (holidays) from `from`
     /// (default: now) until `until` (milliseconds since the epoch).
@@ -439,7 +452,18 @@ impl Daemon {
         transport.online().await;
         let node_id = transport.id();
         let address = transport.address();
-        let store = DiskStore::open(&config.dir.join("fragments"))?;
+        let settings = load_settings(&config.dir);
+        let mut disks = vec![(
+            config.dir.join("fragments"),
+            settings.main_disk_bytes.unwrap_or(u64::MAX),
+        )];
+        disks.extend(
+            settings
+                .extra_disks
+                .iter()
+                .map(|d| (PathBuf::from(&d.path), d.capacity_bytes)),
+        );
+        let store = Disks::open(&disks)?;
         let log = load_log(&config.dir)?;
         let registry = log
             .registry()
@@ -485,7 +509,7 @@ impl Daemon {
             last_gc: now_ms(),
             grants: BTreeMap::new(),
             mails_seen: 0,
-            settings: load_settings(&config.dir),
+            settings,
             purge_master: None,
             limits: rednet_net::Limits::default(),
             relays: registry_relays,
@@ -588,9 +612,20 @@ fn hex32(s: &str) -> anyhow::Result<[u8; 32]> {
         .map_err(|_| anyhow!("expected 32 bytes of hex"))
 }
 
+/// An extra disk given to the registry, besides the data directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ExtraDisk {
+    path: String,
+    capacity_bytes: u64,
+}
+
 /// Settings of this device (not shared with the user's other devices).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct LocalSettings {
+    /// Space given in the data directory (the rest is on `extra_disks`).
+    main_disk_bytes: Option<u64>,
+    extra_disks: Vec<ExtraDisk>,
     cache_bytes: Option<u64>,
     offline: Vec<String>,
     up_bytes_per_sec: Option<u64>,
@@ -669,7 +704,7 @@ struct Actor {
     relays: Vec<String>,
     /// Last time the registry state was pushed into the node.
     last_refresh: u64,
-    node: Node<DiskStore>,
+    node: Node<Disks>,
     log: OpLog,
     persisted: BTreeSet<OpHash>,
     /// Known addresses of member devices.
@@ -1933,12 +1968,50 @@ impl Actor {
                 domain,
                 capacity_bytes,
             } => {
-                self.check_capacity_reduction(capacity_bytes)?;
+                // `capacity_bytes` is the space in the data directory; the
+                // registry gets the total with the extra disks.
+                let total = capacity_bytes.saturating_add(self.extra_disk_bytes());
+                self.check_capacity_reduction(total)?;
+                let main = self.dir.join("fragments");
+                self.node.store_mut().resize(&main, capacity_bytes)?;
+                self.settings.main_disk_bytes = Some(capacity_bytes);
+                save_settings(&self.dir, &self.settings);
                 self.simple(Body::RegisterNode {
                     device: self.device().id(),
                     domain,
-                    capacity_bytes,
+                    capacity_bytes: total,
                 })
+            }
+            Request::AddDisk {
+                path,
+                capacity_bytes,
+            } => {
+                let domain = self.my_domain()?;
+                self.node
+                    .store_mut()
+                    .add(Path::new(&path), capacity_bytes)?;
+                self.settings.extra_disks.push(ExtraDisk {
+                    path,
+                    capacity_bytes,
+                });
+                save_settings(&self.dir, &self.settings);
+                self.reregister(domain)
+            }
+            Request::RemoveDisk { path } => {
+                let domain = self.my_domain()?;
+                let removed = self
+                    .settings
+                    .extra_disks
+                    .iter()
+                    .find(|d| d.path == path)
+                    .ok_or_else(|| anyhow!("{path} is not an extra disk of this node"))?
+                    .capacity_bytes;
+                let total = self.registered_bytes().saturating_sub(removed);
+                self.check_capacity_reduction(total)?;
+                self.node.store_mut().remove_disk(Path::new(&path))?;
+                self.settings.extra_disks.retain(|d| d.path != path);
+                save_settings(&self.dir, &self.settings);
+                self.reregister(domain)
             }
             Request::RetireNode => self.simple(Body::RetireNode {
                 device: self.device().id(),
@@ -2069,6 +2142,39 @@ impl Actor {
     }
 
     /// Refuses to shrink this node below what its owner already stores.
+    fn extra_disk_bytes(&self) -> u64 {
+        self.settings
+            .extra_disks
+            .iter()
+            .map(|d| d.capacity_bytes)
+            .sum()
+    }
+
+    /// Space this node gives according to the registry.
+    fn registered_bytes(&self) -> u64 {
+        let me = self.device().id();
+        self.state()
+            .and_then(|s| s.nodes.get(&me).map(|n| n.capacity_bytes))
+            .unwrap_or(0)
+    }
+
+    fn my_domain(&self) -> anyhow::Result<String> {
+        let me = self.device().id();
+        self.state()
+            .and_then(|s| s.nodes.get(&me).map(|n| n.domain.clone()))
+            .ok_or_else(|| anyhow!("give space on this device first (its home and size)"))
+    }
+
+    /// Announces the total of this node's disks to the registry.
+    fn reregister(&mut self, domain: String) -> anyhow::Result<Value> {
+        let main = self.settings.main_disk_bytes.unwrap_or(0);
+        self.simple(Body::RegisterNode {
+            device: self.device().id(),
+            domain,
+            capacity_bytes: main.saturating_add(self.extra_disk_bytes()),
+        })
+    }
+
     fn check_capacity_reduction(&self, capacity_bytes: u64) -> anyhow::Result<()> {
         let (Some(state), Some(user)) = (self.state(), self.user()) else {
             return Ok(());
@@ -2107,6 +2213,12 @@ impl Actor {
             "hosted_objects": self.node.hosted().len(),
             "own_objects": self.node.catalog().len(),
             "stored_bytes": self.node.store().used_bytes(),
+            "disks": self.node.store().disks().iter().enumerate().map(|(i, d)| json!({
+                "path": d.path.display().to_string(),
+                "capacity_bytes": (i > 0 || self.settings.main_disk_bytes.is_some()).then_some(d.capacity_bytes),
+                "used_bytes": d.used_bytes,
+                "main": i == 0,
+            })).collect::<Vec<_>>(),
         });
         let Some(state) = self.state() else {
             return status;
@@ -2151,6 +2263,11 @@ impl Actor {
                 };
                 json!({
                     "device": hex::encode(device.0),
+                    "owner": hex::encode(n.owner.0),
+                    "owner_name": state.members.get(&n.owner).map(|m| m.profile.name.clone()),
+                    "device_name": state.members.get(&n.owner).and_then(|m| m.devices.get(device)).map(|c| c.name.clone()),
+                    "mine": id == me,
+                    "away_until": state.away_until(*device, now_ms()),
                     "domain": n.domain,
                     "link": link,
                     "capacity_bytes": n.capacity_bytes,

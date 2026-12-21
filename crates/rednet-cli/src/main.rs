@@ -105,6 +105,20 @@ enum Command {
     },
     /// Stops storing data for the registry on this device.
     Retire,
+    /// Gives another disk of this device to the registry, e.g.
+    /// `rednet add-disk /mnt/disk2/rednet --capacity 2T`.
+    AddDisk {
+        /// Directory on that disk (created if needed).
+        path: String,
+        /// Space to give on it.
+        #[arg(long)]
+        capacity: String,
+    },
+    /// Stops using an extra disk (its data moves to this device's other disks).
+    RemoveDisk {
+        /// Directory given with `add-disk`.
+        path: String,
+    },
     /// Announces that this storage node will be away (holidays); up to 14
     /// days needs no approval, longer needs an admin (at most 60 days).
     Away {
@@ -363,6 +377,15 @@ fn request(command: Command) -> anyhow::Result<Value> {
             json!({ "cmd": "announce_absence", "from": from, "until": local_midnight(&until)? })
         }
         Command::Back => json!({ "cmd": "end_absence" }),
+        Command::AddDisk { path, capacity } => json!({
+            "cmd": "add_disk",
+            "path": std::path::absolute(&path)?.display().to_string(),
+            "capacity_bytes": parse_size(&capacity)?,
+        }),
+        Command::RemoveDisk { path } => json!({
+            "cmd": "remove_disk",
+            "path": std::path::absolute(&path)?.display().to_string(),
+        }),
         Command::ApproveAbsence { absence } => {
             json!({ "cmd": "approve_absence", "absence": absence })
         }

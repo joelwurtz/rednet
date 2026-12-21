@@ -815,3 +815,70 @@ async fn storage_nodes_announce_their_absences() {
     let absences = ok(&daemons[1], Request::Status).await["registry"]["absences"].clone();
     assert_eq!(absences.as_array().map(Vec::len), Some(0), "{absences}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adding_a_disk_grows_the_space_given() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let extra = tempfile::tempdir().expect("extra disk");
+    let d = daemon(dir.path()).await;
+    ok(
+        &d,
+        Request::Create {
+            registry: "famille".into(),
+            user: "Alice".into(),
+            device: "NAS".into(),
+        },
+    )
+    .await;
+    ok(
+        &d,
+        Request::RegisterNode {
+            domain: "maison".into(),
+            capacity_bytes: 1 << 30,
+        },
+    )
+    .await;
+    let capacity = async || {
+        ok(&d, Request::Status).await["registry"]["nodes"][0]["capacity_bytes"]
+            .as_u64()
+            .expect("capacity")
+    };
+
+    ok(
+        &d,
+        Request::AddDisk {
+            path: extra.path().display().to_string(),
+            capacity_bytes: 2 << 30,
+        },
+    )
+    .await;
+    assert_eq!(capacity().await, 3 << 30);
+    let status = ok(&d, Request::Status).await;
+    assert_eq!(
+        status["disks"].as_array().map(Vec::len),
+        Some(2),
+        "{status}"
+    );
+    assert_eq!(status["registry"]["nodes"][0]["domain"], "maison");
+
+    // The disk list survives a restart.
+    ok(&d, Request::Shutdown).await;
+    let d = daemon(dir.path()).await;
+    let status = ok(&d, Request::Status).await;
+    assert_eq!(
+        status["disks"].as_array().map(Vec::len),
+        Some(2),
+        "{status}"
+    );
+
+    ok(
+        &d,
+        Request::RemoveDisk {
+            path: extra.path().display().to_string(),
+        },
+    )
+    .await;
+    let status = ok(&d, Request::Status).await;
+    assert_eq!(status["disks"].as_array().map(Vec::len), Some(1));
+    assert_eq!(status["registry"]["nodes"][0]["capacity_bytes"], 1u64 << 30);
+}

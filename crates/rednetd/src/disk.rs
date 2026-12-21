@@ -126,6 +126,174 @@ impl Store for DiskStore {
     }
 }
 
+/// One disk of a [`Disks`] store, for status reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskInfo {
+    /// Directory holding the fragments.
+    pub path: PathBuf,
+    /// Space given to the registry on it.
+    pub capacity_bytes: u64,
+    /// Space used by fragments.
+    pub used_bytes: u64,
+}
+
+/// Fragments spread over several disks (directories), each with its own
+/// size: the space a node gives is their sum.
+#[derive(Debug)]
+pub struct Disks {
+    disks: Vec<(DiskStore, u64)>,
+}
+
+impl Disks {
+    /// Opens every disk (`path`, capacity).
+    ///
+    /// # Errors
+    ///
+    /// Fails if a directory cannot be read or created.
+    pub fn open(disks: &[(PathBuf, u64)]) -> Result<Self, StoreError> {
+        let disks = disks
+            .iter()
+            .map(|(path, capacity)| Ok((DiskStore::open(path)?, *capacity)))
+            .collect::<Result<_, StoreError>>()?;
+        Ok(Self { disks })
+    }
+
+    /// Total space given.
+    #[must_use]
+    pub fn capacity_bytes(&self) -> u64 {
+        self.disks.iter().map(|(_, c)| *c).sum()
+    }
+
+    /// Each disk, in order.
+    #[must_use]
+    pub fn disks(&self) -> Vec<DiskInfo> {
+        self.disks
+            .iter()
+            .map(|(d, c)| DiskInfo {
+                path: d.root.clone(),
+                capacity_bytes: *c,
+                used_bytes: d.used,
+            })
+            .collect()
+    }
+
+    /// Adds a disk.
+    ///
+    /// # Errors
+    ///
+    /// Fails if it is already used or cannot be opened.
+    pub fn add(&mut self, path: &Path, capacity_bytes: u64) -> Result<(), StoreError> {
+        if self.position(path).is_some() {
+            return Err(StoreError(format!("{} is already used", path.display())));
+        }
+        self.disks.push((DiskStore::open(path)?, capacity_bytes));
+        Ok(())
+    }
+
+    /// Changes the space given on a disk.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the disk is unknown.
+    pub fn resize(&mut self, path: &Path, capacity_bytes: u64) -> Result<(), StoreError> {
+        let i = self.position(path).ok_or_else(|| unknown(path))?;
+        self.disks[i].1 = capacity_bytes;
+        Ok(())
+    }
+
+    /// Removes a disk after moving its fragments to the others.
+    ///
+    /// # Errors
+    ///
+    /// Fails, moving nothing, if the other disks lack room.
+    pub fn remove_disk(&mut self, path: &Path) -> Result<(), StoreError> {
+        let i = self.position(path).ok_or_else(|| unknown(path))?;
+        let (leaving, _) = &self.disks[i];
+        let free_elsewhere: u64 = self
+            .disks
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, (d, c))| c.saturating_sub(d.used))
+            .sum();
+        if leaving.used > free_elsewhere {
+            return Err(StoreError(format!(
+                "the other disks lack {} bytes to take over {}",
+                leaving.used - free_elsewhere,
+                path.display()
+            )));
+        }
+        let (mut leaving, _) = self.disks.remove(i);
+        for key in leaving.keys()? {
+            if let Some(fragment) = leaving.get(&key)? {
+                self.put(key, fragment)?;
+            }
+            leaving.remove(&key)?;
+        }
+        Ok(())
+    }
+
+    fn position(&self, path: &Path) -> Option<usize> {
+        self.disks.iter().position(|(d, _)| d.root == path)
+    }
+
+    fn holder(&self, key: &SlotKey) -> Option<usize> {
+        self.disks
+            .iter()
+            .position(|(d, _)| d.sizes.contains_key(key))
+    }
+}
+
+fn unknown(path: &Path) -> StoreError {
+    StoreError(format!(
+        "{} is not one of this node's disks",
+        path.display()
+    ))
+}
+
+impl Store for Disks {
+    fn put(&mut self, key: SlotKey, fragment: Fragment) -> Result<(), StoreError> {
+        let len = fragment.to_bytes().len() as u64;
+        let target = self.holder(&key).or_else(|| {
+            self.disks
+                .iter()
+                .enumerate()
+                .map(|(i, (d, c))| (i, c.saturating_sub(d.used)))
+                .filter(|(_, free)| *free >= len)
+                .max_by_key(|(_, free)| *free)
+                .map(|(i, _)| i)
+        });
+        let i = target.ok_or_else(|| StoreError("every disk is full".into()))?;
+        self.disks[i].0.put(key, fragment)
+    }
+
+    fn get(&self, key: &SlotKey) -> Result<Option<Fragment>, StoreError> {
+        match self.holder(key) {
+            Some(i) => self.disks[i].0.get(key),
+            None => Ok(None),
+        }
+    }
+
+    fn remove(&mut self, key: &SlotKey) -> Result<(), StoreError> {
+        match self.holder(key) {
+            Some(i) => self.disks[i].0.remove(key),
+            None => Ok(()),
+        }
+    }
+
+    fn keys(&self) -> Result<Vec<SlotKey>, StoreError> {
+        Ok(self
+            .disks
+            .iter()
+            .flat_map(|(d, _)| d.sizes.keys().copied())
+            .collect())
+    }
+
+    fn used_bytes(&self) -> u64 {
+        self.disks.iter().map(|(d, _)| d.used).sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rednet_core::object::{ObjectKey, RegistryId, encode};
@@ -160,5 +328,102 @@ mod tests {
         store.remove(&key).expect("remove");
         assert_eq!(store.used_bytes(), 0);
         assert_eq!(store.get(&key).expect("get"), None);
+    }
+
+    /// Ten fragments of one object, and the size of each.
+    fn fragments() -> (Vec<(SlotKey, Fragment)>, u64) {
+        let (manifest, fragments) = encode(
+            RegistryId::from_bytes([1; 32]),
+            &[7; 10_000],
+            &ObjectKey::from_bytes([2; 32]),
+            Scheme::ErasureCoding { data: 5, total: 10 },
+        )
+        .expect("encode");
+        let len = fragments[0].to_bytes().len() as u64;
+        let keyed = fragments
+            .into_iter()
+            .zip(0u16..)
+            .map(|(f, index)| {
+                (
+                    SlotKey {
+                        object: manifest.id(),
+                        epoch: 1,
+                        index,
+                    },
+                    f,
+                )
+            })
+            .collect();
+        (keyed, len)
+    }
+
+    #[test]
+    fn fragments_spread_over_the_disks_and_survive_reopening() {
+        let (a, b) = (
+            tempfile::tempdir().expect("a"),
+            tempfile::tempdir().expect("b"),
+        );
+        let (fragments, len) = fragments();
+        let disks = [
+            (a.path().to_owned(), 6 * len),
+            (b.path().to_owned(), 6 * len),
+        ];
+
+        let mut store = Disks::open(&disks).expect("open");
+        for (key, fragment) in &fragments {
+            store.put(*key, fragment.clone()).expect("put");
+        }
+        assert_eq!(store.capacity_bytes(), 12 * len);
+        let used: Vec<u64> = store.disks().iter().map(|d| d.used_bytes).collect();
+        assert_eq!(used, vec![5 * len, 5 * len], "spread by free space");
+        drop(store);
+
+        let store = Disks::open(&disks).expect("reopen");
+        assert_eq!(store.used_bytes(), 10 * len);
+        for (key, fragment) in &fragments {
+            assert_eq!(store.get(key).expect("get").as_ref(), Some(fragment));
+        }
+    }
+
+    #[test]
+    fn full_disks_refuse_more_fragments() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (fragments, len) = fragments();
+        let mut store = Disks::open(&[(dir.path().to_owned(), 2 * len)]).expect("open");
+
+        store
+            .put(fragments[0].0, fragments[0].1.clone())
+            .expect("first");
+        store
+            .put(fragments[1].0, fragments[1].1.clone())
+            .expect("second");
+
+        assert!(store.put(fragments[2].0, fragments[2].1.clone()).is_err());
+    }
+
+    #[test]
+    fn removing_a_disk_moves_its_fragments_to_the_others() {
+        let (a, b) = (
+            tempfile::tempdir().expect("a"),
+            tempfile::tempdir().expect("b"),
+        );
+        let (fragments, len) = fragments();
+        let mut store = Disks::open(&[(a.path().to_owned(), 10 * len)]).expect("open");
+        for (key, fragment) in &fragments[..4] {
+            store.put(*key, fragment.clone()).expect("put");
+        }
+
+        // Not enough room elsewhere: refused, nothing moves.
+        store.add(b.path(), 2 * len).expect("add");
+        assert!(store.remove_disk(a.path()).is_err());
+        assert_eq!(store.disks().len(), 2);
+
+        store.resize(b.path(), 10 * len).expect("resize");
+        store.remove_disk(a.path()).expect("remove");
+        assert_eq!(store.disks().len(), 1);
+        for (key, fragment) in &fragments[..4] {
+            assert_eq!(store.get(key).expect("get").as_ref(), Some(fragment));
+        }
+        assert_eq!(std::fs::read_dir(a.path()).expect("a").count(), 0);
     }
 }
