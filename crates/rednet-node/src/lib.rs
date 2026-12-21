@@ -1014,6 +1014,54 @@ impl<S: Store> Node<S> {
         others + self.local_usage().get(&quota).copied().unwrap_or(0)
     }
 
+    /// Useful bytes new objects can still take on the network with the
+    /// current plan: free space of the reliable nodes not known to be dead,
+    /// spread as placement spreads fragments (small nodes limit it).
+    #[must_use]
+    pub fn writable_bytes(&self) -> u64 {
+        let Ok(plan) = self.plan() else {
+            return 0;
+        };
+        let (fragments, tolerated) = match plan.scheme() {
+            Scheme::ErasureCoding { data, total } => (total, total - data),
+            Scheme::Replication { copies } => (copies, copies.saturating_sub(1)),
+        };
+        // Short absences do not shrink the disk: last known free space.
+        let candidates: Vec<Candidate> = self
+            .members
+            .values()
+            .filter(|m| m.reliable && !self.is_dead(m.node) && !self.is_suspect(m.node))
+            .map(|m| Candidate {
+                node: m.node,
+                domain: m.domain.clone(),
+                free_bytes: if m.node == self.id {
+                    self.free_bytes()
+                } else {
+                    self.peers.get(&m.node).map_or(0, |p| p.free_bytes)
+                },
+            })
+            .collect();
+        let stripe = placement::stripe_capacity(&candidates, fragments, tolerated.max(1));
+        plan.usable_bytes(stripe.saturating_mul(u64::from(fragments)))
+    }
+
+    /// Space of `quota` as its user sees it, in useful bytes: `(size, used)`.
+    /// The size is the useful share of the raw `limit`, but no more than
+    /// what is used plus what the network can still take
+    /// ([`Self::writable_bytes`]).
+    #[must_use]
+    pub fn useful_space(&self, quota: QuotaId, limit: u64) -> (u64, u64) {
+        let Ok(plan) = self.plan() else {
+            return (0, 0);
+        };
+        let used = plan.usable_bytes(self.usage(quota));
+        let size = plan
+            .usable_bytes(limit)
+            .min(used.saturating_add(self.writable_bytes()))
+            .max(used);
+        (size, used)
+    }
+
     /// Sets each user's quota (from the registry). `None` disables quotas.
     pub fn set_quotas(&mut self, quotas: Option<BTreeMap<QuotaId, u64>>) {
         self.quotas = quotas;

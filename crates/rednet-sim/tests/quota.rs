@@ -101,3 +101,56 @@ fn quota_of_raw_space_lets_the_user_store_its_useful_share() {
         sim.seed()
     );
 }
+
+#[test]
+fn disk_size_is_what_the_smallest_node_lets_every_copy_take() {
+    // One member, three nodes (100, 50 and 100 kB): three copies of each
+    // object, so the 50 kB node is full first.
+    let mut sim = Sim::new(41, RedundancyPolicy::default());
+    let nodes = sim.add_nodes(3);
+    for (node, capacity) in nodes.iter().zip([100_000, 50_000, 100_000]) {
+        sim.set_capacity(*node, capacity);
+    }
+    sim.warm_up();
+    let client = nodes[0];
+    let quota = 250_000;
+    sim.set_quotas(&[(client, quota)]);
+    let plan = sim.plan(client).expect("plan");
+    assert_eq!(plan.usable_bytes(quota), 83_333, "the useful quota");
+
+    assert_eq!(
+        sim.useful_space(client, client, quota),
+        (50_000, 0),
+        "seed {}: the disk shows what can really be stored",
+        sim.seed()
+    );
+
+    let (stored, refusal) = fill(&mut sim, client);
+
+    // Hosts refuse because the small node is full, well under the quota.
+    assert!(
+        matches!(refusal, PutError::Failed),
+        "seed {}: {refusal:?}",
+        sim.seed()
+    );
+    let useful = (stored * PHOTO) as u64;
+    assert!(
+        useful <= 50_000 && useful + PHOTO as u64 > 50_000,
+        "seed {}: {stored} photos",
+        sim.seed()
+    );
+    sim.run_for(3_000);
+    for observer in &nodes {
+        let (size, used) = sim.useful_space(*observer, client, quota);
+        assert!(
+            (useful..useful + 1_000).contains(&used),
+            "seed {}: shows {used} used for {useful} stored",
+            sim.seed()
+        );
+        assert!(
+            size.abs_diff(50_000) < 1_000,
+            "seed {}: size {size} once full",
+            sim.seed()
+        );
+    }
+}

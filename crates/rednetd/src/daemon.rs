@@ -2284,10 +2284,15 @@ impl Actor {
         ))
     }
 
-    /// The user's quota and usage in useful bytes, for display.
+    /// The user's space in useful bytes, for display: `(size, used)`. The
+    /// size is the useful quota, bounded by what the network can still
+    /// take (the smallest nodes fill first).
     fn quota(&self, state: &State) -> Option<(u64, u64)> {
-        let (quota, used) = self.raw_quota(state)?;
-        Some((self.usable(quota), self.usable(used)))
+        let user = self.user()?;
+        Some(
+            self.node
+                .useful_space(QuotaId(user.0), state.quota(user, |_| true)),
+        )
     }
 
     /// Gives the mounted disk its size (`df`, file managers).
@@ -2417,9 +2422,11 @@ impl Actor {
         let quota = self
             .quota(&state)
             .zip(raw)
-            .map(|((quota, used), (raw_quota, raw_used))| {
+            .map(|((size, used), (raw_quota, raw_used))| {
                 json!({
-                    "quota_bytes": quota,
+                    // What the user can reach, and what the registry allows.
+                    "quota_bytes": size,
+                    "allowed_bytes": self.usable(raw_quota),
                     "used_bytes": used,
                     "raw_quota_bytes": raw_quota,
                     "raw_used_bytes": raw_used,

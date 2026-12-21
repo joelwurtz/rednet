@@ -149,6 +149,66 @@ pub fn place(request: Request<'_>, candidates: &[Candidate]) -> Result<Placement
     })
 }
 
+/// How many bytes of fragments each of an object's `fragments` positions
+/// can still receive across `candidates`, when objects are spread like
+/// [`place`] does: distinct nodes, at most `max_per_domain` fragments of an
+/// object per failure domain (ignored, as [`place`] does, when there are not
+/// enough domains to respect it).
+///
+/// Multiply by the data fragments per object (`k`) for the useful bytes
+/// the network can still store. Small nodes limit it: with as many nodes as
+/// fragments, every object has a fragment on the smallest one. This is the
+/// fluid limit (objects much smaller than nodes), an upper bound placement
+/// reaches when it fills nodes evenly.
+#[must_use]
+pub fn stripe_capacity(candidates: &[Candidate], fragments: u16, max_per_domain: u16) -> u64 {
+    let n = u128::from(fragments);
+    if n == 0 {
+        return 0;
+    }
+    let mut nodes: std::collections::BTreeMap<NodeId, &Candidate> =
+        std::collections::BTreeMap::new();
+    for c in candidates {
+        nodes.entry(c.node).or_insert(c);
+    }
+    let mut domains: std::collections::BTreeMap<&FailureDomain, Vec<u64>> =
+        std::collections::BTreeMap::new();
+    for c in nodes.values() {
+        domains.entry(&c.domain).or_default().push(c.free_bytes);
+    }
+    let per_domain = u128::from(max_per_domain.max(1));
+    let spread: u128 = domains
+        .values()
+        .map(|d| (d.len() as u128).min(per_domain))
+        .sum();
+    // Not enough domains: placement only keeps fragments on distinct nodes.
+    let per_domain = if spread < n { n } else { per_domain };
+    // Fragment bytes the network takes if each position receives `stripe`.
+    let fits = |stripe: u64| {
+        let s = u128::from(stripe);
+        let taken: u128 = domains
+            .values()
+            .map(|d| {
+                let nodes: u128 = d.iter().map(|free| u128::from(*free).min(s)).sum();
+                nodes.min(per_domain * s)
+            })
+            .sum();
+        taken >= n * s
+    };
+    // `fits` holds from 0 up to the answer (a concave function over a line).
+    let total: u128 = nodes.values().map(|c| u128::from(c.free_bytes)).sum();
+    let (mut low, mut high) = (0u64, u64::try_from(total / n).unwrap_or(u64::MAX));
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
 /// Why fragments could not be placed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlacementError {
@@ -192,6 +252,59 @@ mod tests {
             max_per_domain,
             already_placed: &[],
         }
+    }
+
+    fn sized(nodes: &[(&str, u64)]) -> Vec<Candidate> {
+        nodes
+            .iter()
+            .zip(1u8..)
+            .map(|((domain, free_bytes), n)| Candidate {
+                node: node(n),
+                domain: FailureDomain::new(*domain),
+                free_bytes: *free_bytes,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn smallest_node_limits_copies_on_every_node() {
+        // Three copies on three nodes: each object is on the 50 GB one.
+        let nodes = sized(&[("maison", 100), ("bureau", 50), ("ovh", 100)]);
+
+        assert_eq!(stripe_capacity(&nodes, 3, 2), 50);
+    }
+
+    #[test]
+    fn spare_nodes_share_the_load_of_small_ones() {
+        let nodes = sized(&[("a", 100), ("b", 100), ("c", 100), ("d", 100)]);
+        assert_eq!(stripe_capacity(&nodes, 3, 2), 133);
+
+        let uneven = sized(&[("a", 300), ("b", 10), ("c", 100), ("d", 100)]);
+        // b is full early, then a, c and d hold one fragment each.
+        assert_eq!(stripe_capacity(&uneven, 3, 2), 105);
+    }
+
+    #[test]
+    fn a_domain_holds_at_most_its_share_of_each_object() {
+        let nodes = sized(&[("a", 100), ("a", 100), ("b", 100), ("c", 100)]);
+
+        assert_eq!(stripe_capacity(&nodes, 3, 1), 100);
+        assert_eq!(stripe_capacity(&nodes, 3, 2), 133);
+    }
+
+    #[test]
+    fn too_few_domains_only_keep_fragments_on_distinct_nodes() {
+        let nodes = sized(&[("home", 100), ("home", 100), ("home", 100)]);
+
+        assert_eq!(stripe_capacity(&nodes, 3, 2), 100);
+    }
+
+    #[test]
+    fn fewer_nodes_than_fragments_store_nothing() {
+        let nodes = sized(&[("a", 100), ("b", 100)]);
+
+        assert_eq!(stripe_capacity(&nodes, 3, 2), 0);
+        assert_eq!(stripe_capacity(&[], 3, 2), 0);
     }
 
     #[test]

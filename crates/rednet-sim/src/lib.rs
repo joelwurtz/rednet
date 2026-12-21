@@ -391,8 +391,13 @@ impl Sim {
         let id = manifest.id();
         self.plaintexts.insert(id, plaintext.to_vec());
         let start = self.events.len();
-        self.with_node(client, |n| n.put(manifest, fragments))
-            .expect("put");
+        // No node with room for a fragment: the network is full.
+        if self
+            .with_node(client, |n| n.put(manifest, fragments))
+            .is_err()
+        {
+            return Err(PutError::Failed);
+        }
         let deadline = self.now + timeout;
         while self.now < deadline {
             self.step();
@@ -738,6 +743,14 @@ impl Sim {
     #[must_use]
     pub fn usage(&self, observer: NodeId, user: NodeId) -> u64 {
         self.node(observer).usage(self.nodes[&user].quota)
+    }
+
+    /// `(size, used)` of `user`'s space in useful bytes, for a raw quota of
+    /// `limit`, as `observer` would display it.
+    #[must_use]
+    pub fn useful_space(&self, observer: NodeId, user: NodeId, limit: u64) -> (u64, u64) {
+        self.node(observer)
+            .useful_space(self.nodes[&user].quota, limit)
     }
 
     /// Redundancy plan `node` would encode new objects with.

@@ -263,7 +263,7 @@ function renderHome() {
     ${allGood ? `<div class="notice ok">Tout va bien : vos fichiers sont protégés.</div>` : ""}
     ${notices.map(([k, text, [label, to]]) => `<div class="notice ${k}"><span>${text}</span><button class="small" data-go="${to}">${label}</button></div>`).join("")}
     <div class="cards">
-      <div class="card stat"><span>Votre espace</span><strong>${size(q.used_bytes)} / ${size(q.quota_bytes)}</strong><div class="bar"><div id="quota-bar"></div></div><small class="muted">Il grandit avec l'espace que vous donnez.</small></div>
+      <div class="card stat"><span>Votre espace</span><strong>${size(q.used_bytes)} / ${size(q.quota_bytes)}</strong><div class="bar"><div id="quota-bar"></div></div><small class="muted">${q.allowed_bytes > q.quota_bytes * 1.05 ? `Limité par le plus petit ordinateur de stockage, qui garde un morceau de chaque fichier (quota : ${size(q.allowed_bytes)}).` : "Il grandit avec l'espace que vous donnez."}</small></div>
       <div class="card stat"><span>Sécurité</span><strong>${!r.redundancy ? "—" : r.redundancy.tolerated_losses ? `${r.redundancy.tolerated_losses} panne${r.redundancy.tolerated_losses > 1 ? "s" : ""}` : "Aucune panne"}</strong><small class="muted">${r.redundancy ? "d'ordinateur supportée sans rien perdre" : "aucun ordinateur de stockage"}</small></div>
       <div class="card stat"><span>Cet ordinateur garde</span><strong>${size(status.stored_bytes)}</strong><small class="muted">pour les autres membres (illisible pour vous)</small></div>
     </div>
