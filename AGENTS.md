@@ -10,7 +10,8 @@ rednet est un système de fichiers distribué, chiffré de bout en bout, partag�
 
 ## État actuel
 
-Aucune implémentation. Prochain jalon : **jalon 1 — cœur de stockage sans réseau** (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation (jalon 2) valide l'invariant de durabilité.
+- **Jalon 1 — cœur de stockage sans réseau : fait** (`rednet-core`) : politique de redondance, chiffrement et erasure coding des objets, formats versionnés des manifestes et fragments, découpage par contenu à clé.
+- Prochain jalon : **jalon 2 — simulation** (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation valide l'invariant de durabilité.
 
 ## Organisation prévue du workspace
 
