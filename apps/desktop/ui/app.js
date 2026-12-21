@@ -59,13 +59,21 @@ function row(cells, action) {
   return tr;
 }
 
+// Whether the banner currently says the daemon is unreachable.
+let daemonDown = false;
+
 async function refresh() {
   let status;
   try {
     status = await call({ cmd: "status" });
   } catch (e) {
     banner(`Le service rednet ne répond pas : ${e}`);
+    daemonDown = true;
     return;
+  }
+  if (daemonDown) {
+    banner("");
+    daemonDown = false;
   }
   const registry = status.registry;
   $("#no-registry").hidden = !!registry;
@@ -170,6 +178,7 @@ async function refreshDrive() {
   $("#mac-drive").hidden = !mac;
   $("#mount").hidden = mac || !!drive.mounted;
   $("#unmount").hidden = mac || !drive.mounted;
+  $("#drive-state").hidden = mac;
   $("#drive-state").textContent = drive.mounted ? `Vos fichiers sont dans ${drive.mounted}.` : "Le disque n'est pas monté.";
   $("#mount").path.value ||= drive.default;
 }
