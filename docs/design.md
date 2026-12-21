@@ -186,11 +186,12 @@ Lisible par les hébergeurs, il ne révèle ni le nom, ni le contenu, ni le prop
 
 ### 6.6 Quotas
 
-- Quota **proportionnel à l'espace fourni et prouvé**, multiplié par le ratio `k/n` du registre.
+- Quota **égal à l'espace fourni et prouvé** (nœuds fiables), plus les délégations reçues, moins les délégations données. Quota et usage sont comptés en **octets bruts** : tous les fragments de tous les objets, copies comprises. La redondance n'est donc comptée qu'une fois, par l'usage ; le quota n'est pas multiplié par `k/n`.
+- **Affichage en espace utile** : l'utilisateur voit quota, usage et délégations multipliés par le ratio `k/n` du plan courant (`rednet status`, taille du disque virtuel, app). Exemple : 250 Go donnés et 3 copies (moins de 4 nœuds) donnent 83 Go utiles ; un fichier de 277 Mo compte 831 Mo bruts et s'affiche 277 Mo. Quand le réseau grandit et que `k/n` monte, l'espace utile de chacun grandit sans rien changer au registre.
 - **Rapports d'usage** : chaque nœud publie, avec ses réponses aux sondes de vie, les octets qu'il héberge pour chaque quota (identifiant de quota = identifiant du propriétaire, porté par chaque placement). Les messages sont authentifiés par le transport (connexion chiffrée liée à la clé du nœud). Usage d'un membre = somme des derniers rapports de tous les nœuds.
-- Un hébergeur **refuse** un nouvel objet si l'usage du propriétaire plus le coût de l'objet entier (n fragments) dépasse son quota. Les réparations et réencodages d'objets existants ne sont jamais refusés. La comptabilité est à cohérence éventuelle : des envois simultanés peuvent dépasser le quota d'au plus la durée d'un tour de rapports.
+- Un hébergeur **refuse** un nouvel objet si l'usage brut du propriétaire plus le coût brut de l'objet entier (n fragments) dépasse son quota brut. Chaque hébergeur calcule les quotas à partir du registre : tous doivent appliquer la même règle. Les réparations et réencodages d'objets existants ne sont jamais refusés. La comptabilité est à cohérence éventuelle : des envois simultanés peuvent dépasser le quota d'au plus la durée d'un tour de rapports.
 - **Disponibilité mesurée** : chaque nœud compte les sondes envoyées et répondues par pair, par tranches, sur une fenêtre glissante (30 jours). Sans au moins une demi-fenêtre d'historique, pas de verdict. Sous le seuil du registre, le nœud est rétrogradé : exclu du placement et du plan, ses fragments sont reconstruits ailleurs.
-- **Délégation de quota** : un membre peut céder une partie de son quota à un autre (signée, révocable, journalisée). Permet d'inclure des membres sans nœud fiable.
+- **Délégation de quota** : un membre peut céder une partie de son quota à un autre (signée, révocable, journalisée). Permet d'inclure des membres sans nœud fiable. L'utilisateur donne un montant **utile** (`rednet give … 20G`), converti en octets bruts avec le `k/n` courant pour l'opération du registre ; son équivalent utile suit ensuite la redondance du réseau, comme le quota.
 
 ### 6.7 Preuves de stockage
 

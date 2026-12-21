@@ -732,4 +732,17 @@ impl Sim {
     pub fn used_bytes(&self, node: NodeId) -> u64 {
         self.node(node).store().used_bytes()
     }
+
+    /// Raw bytes (every fragment) charged to `user`'s quota, as `observer`
+    /// sees them from the usage reports.
+    #[must_use]
+    pub fn usage(&self, observer: NodeId, user: NodeId) -> u64 {
+        self.node(observer).usage(self.nodes[&user].quota)
+    }
+
+    /// Redundancy plan `node` would encode new objects with.
+    #[must_use]
+    pub fn plan(&self, node: NodeId) -> Option<rednet_core::redundancy::RedundancyPlan> {
+        self.node(node).plan().ok()
+    }
 }

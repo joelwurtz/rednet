@@ -230,7 +230,7 @@ pub enum Request {
     Delegate {
         /// Member (hex).
         to: String,
-        /// Bytes.
+        /// Useful bytes, as shown in the quota (converted to raw bytes).
         bytes: u64,
     },
     /// Configures social recovery (needs the master phrase).
@@ -863,13 +863,13 @@ impl Actor {
             config.quota = QuotaId(user);
         }
         let threshold = params.reliable_uptime_percent;
-        let usable = self.node.plan().map_or(0, |p| p.usable_percent());
+        // Raw quotas, compared by hosts with raw usage (`docs/design.md` §6.6).
         let quotas: BTreeMap<QuotaId, u64> = state
             .members
             .iter()
             .filter(|(_, m)| m.status.keeps_data())
             .map(|(user, _)| {
-                let quota = state.quota(*user, usable, |d| {
+                let quota = state.quota(*user, |d| {
                     self.node
                         .uptime_percent(NodeId::from_bytes(d.0))
                         .is_none_or(|u| u >= threshold)
@@ -1040,8 +1040,7 @@ impl Actor {
             );
             // When the quota is nearly used up, keep only the minimum (§7.2).
             let tight = self.user().is_some_and(|u| {
-                let usable = self.node.plan().map_or(0, |p| p.usable_percent());
-                let quota = state.quota(u, usable, |_| true);
+                let quota = state.quota(u, |_| true);
                 quota > 0 && self.node.usage(QuotaId(u.0)) >= quota / 100 * 95
             });
             tokio::spawn(async move {
@@ -2077,10 +2076,17 @@ impl Actor {
                 let registry = self.state().ok_or_else(|| anyhow!("not in a registry"))?.id;
                 self.simple(revoke_device(registry, &master, DeviceId(hex32(&device)?)))
             }
-            Request::Delegate { to, bytes } => self.simple(Body::Delegate {
-                to: UserId(hex32(&to)?),
-                bytes,
-            }),
+            Request::Delegate { to, bytes } => {
+                // The user gives useful space; the registry records raw bytes.
+                let plan = self
+                    .node
+                    .plan()
+                    .map_err(|_| anyhow!("the network has no storage node yet"))?;
+                self.simple(Body::Delegate {
+                    to: UserId(hex32(&to)?),
+                    bytes: plan.raw_bytes(bytes),
+                })
+            }
             Request::SetRecovery {
                 threshold,
                 holders,
@@ -2242,14 +2248,14 @@ impl Actor {
         if capacity_bytes >= current.capacity_bytes {
             return Ok(());
         }
-        let usable = self.node.plan().map_or(0, |p| p.usable_percent());
         let mut reduced = state.clone();
         if let Some(node) = reduced.nodes.get_mut(&me) {
             node.capacity_bytes = capacity_bytes;
         }
-        let quota = reduced.quota(user, usable, |_| true);
+        let quota = reduced.quota(user, |_| true);
         let used = self.node.usage(QuotaId(user.0));
         if used > quota {
+            let (used, quota) = (self.usable(used), self.usable(quota));
             bail!(
                 "you store {used} bytes; with this capacity your quota would only be {quota} bytes"
             );
@@ -2262,14 +2268,26 @@ impl Actor {
         Ok(json!({ "op": hex::encode(op.hash().0) }))
     }
 
-    /// The user's quota on the network and the bytes they use.
-    fn quota(&self, state: &State) -> Option<(u64, u64)> {
+    /// Useful bytes that `raw` bytes of fragments hold with the current
+    /// redundancy plan (what users see: quotas are kept raw).
+    fn usable(&self, raw: u64) -> u64 {
+        self.node.plan().map_or(0, |p| p.usable_bytes(raw))
+    }
+
+    /// The user's quota on the network and the bytes they use, raw: every
+    /// fragment counts, as hosts count them.
+    fn raw_quota(&self, state: &State) -> Option<(u64, u64)> {
         let user = self.user()?;
-        let usable = self.node.plan().map_or(0, |p| p.usable_percent());
         Some((
-            state.quota(user, usable, |_| true),
+            state.quota(user, |_| true),
             self.node.usage(QuotaId(user.0)),
         ))
+    }
+
+    /// The user's quota and usage in useful bytes, for display.
+    fn quota(&self, state: &State) -> Option<(u64, u64)> {
+        let (quota, used) = self.raw_quota(state)?;
+        Some((self.usable(quota), self.usable(used)))
     }
 
     /// Gives the mounted disk its size (`df`, file managers).
@@ -2395,12 +2413,18 @@ impl Actor {
                 })
             })
             .collect();
-        let quota = self.quota(&state).map(|(quota, used)| {
-            json!({
-                "quota_bytes": quota,
-                "used_bytes": used,
-            })
-        });
+        let raw = self.raw_quota(&state);
+        let quota = self
+            .quota(&state)
+            .zip(raw)
+            .map(|((quota, used), (raw_quota, raw_used))| {
+                json!({
+                    "quota_bytes": quota,
+                    "used_bytes": used,
+                    "raw_quota_bytes": raw_quota,
+                    "raw_used_bytes": raw_used,
+                })
+            });
         status["registry"] = json!({
             "id": hex::encode(state.id.as_bytes()),
             "name": state.name,
@@ -2428,7 +2452,7 @@ impl Actor {
                 "from_name": state.members.get(&d.from).map(|m| m.profile.name.clone()),
                 "to": hex::encode(d.to.0),
                 "to_name": state.members.get(&d.to).map(|m| m.profile.name.clone()),
-                "bytes": d.bytes,
+                "bytes": self.usable(d.bytes),
             })).collect::<Vec<_>>(),
             "tolerated_absences": state.tolerated_absences(),
             "absences": state.absences.iter().filter(|(_, a)| now_ms() < a.until).map(|(op, a)| json!({

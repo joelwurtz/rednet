@@ -190,7 +190,8 @@ pub enum Body {
     Delegate {
         /// Beneficiary.
         to: UserId,
-        /// Bytes given.
+        /// Raw bytes given (fragment space, like quotas: clients convert
+        /// the useful amount the user typed with the current k/n).
         bytes: u64,
     },
     /// Takes back a delegation.

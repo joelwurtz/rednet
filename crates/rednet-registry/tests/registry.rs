@@ -472,12 +472,13 @@ fn quota_counts_reliable_nodes_and_delegations() {
     let state = log.state(T0 + 20).expect("state");
     let reliable = |_| true;
     assert_eq!(
-        state.quota(alice.id(), 70, reliable),
-        1_400_000_000_000 - 200_000_000_000
+        state.quota(alice.id(), reliable),
+        2_000_000_000_000 - 200_000_000_000,
+        "raw space: every copy counts against it, so no k/n factor here"
     );
-    assert_eq!(state.quota(mum.id(), 70, reliable), 200_000_000_000);
+    assert_eq!(state.quota(mum.id(), reliable), 200_000_000_000);
     assert_eq!(
-        state.quota(alice.id(), 70, |_| false),
+        state.quota(alice.id(), |_| false),
         0,
         "unreliable nodes earn nothing"
     );
@@ -490,9 +491,7 @@ fn quota_counts_reliable_nodes_and_delegations() {
         },
     );
     assert_eq!(
-        log.state(T0 + 40)
-            .expect("state")
-            .quota(mum.id(), 70, reliable),
+        log.state(T0 + 40).expect("state").quota(mum.id(), reliable),
         0
     );
 }

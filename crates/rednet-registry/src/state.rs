@@ -329,24 +329,22 @@ impl State {
         self.admins().len() < 2
     }
 
-    /// Quota of `user`: usable share of the space their reliable nodes
-    /// provide, plus delegations received, minus delegations given.
+    /// Quota of `user`, in raw bytes (every fragment of every object counts
+    /// against it): the space their reliable nodes provide, plus
+    /// delegations received, minus delegations given (`docs/design.md` §6.6).
     ///
+    /// Usage is measured the same way, so hosts compare the two directly;
+    /// the useful share (× k/n) is only computed for display.
     /// `is_reliable` reports measured reliability (known to nodes, not to
-    /// the registry); `usable_percent` comes from the current redundancy plan.
+    /// the registry).
     #[must_use]
-    pub fn quota(
-        &self,
-        user: UserId,
-        usable_percent: u8,
-        is_reliable: impl Fn(DeviceId) -> bool,
-    ) -> u64 {
+    pub fn quota(&self, user: UserId, is_reliable: impl Fn(DeviceId) -> bool) -> u64 {
         let provided: u64 = self
             .nodes
             .iter()
             .filter(|(device, node)| node.owner == user && is_reliable(**device))
-            .map(|(_, node)| node.capacity_bytes / 100 * u64::from(usable_percent))
-            .sum();
+            .map(|(_, node)| node.capacity_bytes)
+            .fold(0, u64::saturating_add);
         let received: u64 = self
             .delegations
             .values()

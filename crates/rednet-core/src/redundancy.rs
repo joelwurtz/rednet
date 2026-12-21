@@ -151,6 +151,26 @@ impl RedundancyPlan {
         let percent = u32::from(data) * 100 / u32::from(total);
         u8::try_from(percent).unwrap_or(100)
     }
+
+    /// Useful bytes that `raw` bytes of fragments hold: `raw × k / n`.
+    ///
+    /// Quotas and usage are kept in raw bytes (every fragment counts); this
+    /// converts them for display.
+    #[must_use]
+    pub fn usable_bytes(&self, raw: u64) -> u64 {
+        let (data, total) = self.scheme.data_and_total();
+        let usable = u128::from(raw) * u128::from(data) / u128::from(total);
+        u64::try_from(usable).unwrap_or(u64::MAX)
+    }
+
+    /// Raw bytes of fragments needed to store `usable` useful bytes:
+    /// `usable × n / k`, rounded up.
+    #[must_use]
+    pub fn raw_bytes(&self, usable: u64) -> u64 {
+        let (data, total) = self.scheme.data_and_total();
+        let raw = (u128::from(usable) * u128::from(total)).div_ceil(u128::from(data));
+        u64::try_from(raw).unwrap_or(u64::MAX)
+    }
 }
 
 /// Invalid [`RedundancyPolicy`] settings.
@@ -228,6 +248,20 @@ mod tests {
         assert_eq!(plan.tolerated_losses(), 2);
         assert_eq!(plan.usable_percent(), 33);
         assert!(!plan.is_degraded());
+    }
+
+    #[test]
+    fn raw_bytes_convert_to_usable_bytes_with_the_exact_ratio() {
+        let replicated = RedundancyPolicy::default().plan(3).expect("3 nodes");
+        let coded = RedundancyPolicy::default().plan(6).expect("6 nodes");
+
+        // 250 GB given on three nodes, three copies: a third is usable.
+        assert_eq!(replicated.usable_bytes(250_000_000_000), 83_333_333_333);
+        assert_eq!(coded.usable_bytes(600), 400);
+        assert_eq!(replicated.raw_bytes(277), 831);
+        assert_eq!(coded.raw_bytes(401), 602, "rounded up");
+        assert_eq!(coded.usable_bytes(u64::MAX), u64::MAX / 6 * 4 + 2);
+        assert_eq!(replicated.raw_bytes(u64::MAX), u64::MAX, "saturates");
     }
 
     #[test]

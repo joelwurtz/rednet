@@ -141,7 +141,8 @@ enum Command {
         /// Device id.
         device: String,
     },
-    /// Gives part of your quota to another member, e.g. 200G.
+    /// Gives part of your quota to another member, e.g. 200G of useful
+    /// space (as `rednet status` shows it).
     Give {
         /// Member id.
         to: String,

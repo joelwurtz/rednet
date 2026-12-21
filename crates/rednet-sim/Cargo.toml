@@ -11,5 +11,8 @@ publish.workspace = true
 rednet-core = { path = "../rednet-core" }
 rednet-node = { path = "../rednet-node" }
 
+[dev-dependencies]
+rednet-registry = { path = "../rednet-registry" }
+
 [lints]
 workspace = true
