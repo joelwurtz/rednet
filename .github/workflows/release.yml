@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+jobs:
+  bundles:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf fuse3 libfuse3-dev
+      - name: Sidecar binaries
+        shell: bash
+        run: apps/desktop/prepare-sidecars.sh ${{ matrix.target }}
+      - if: runner.os == 'macOS'
+        name: File Provider extension
+        run: clients/macos/build-extension.sh
+      - name: Installers (MSI/NSIS, dmg, deb, rpm, AppImage)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop/src-tauri
+          args: --target ${{ matrix.target }}
+          tagName: ${{ github.ref_name }}
+          releaseName: rednet ${{ github.ref_name }}
+          releaseDraft: true
+      - if: runner.os == 'Linux'
+        name: Server tarball (scripts/install.sh)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir dist
+          cp target/${{ matrix.target }}/release/rednetd target/${{ matrix.target }}/release/rednet dist/
+          tar -czf rednet-${{ matrix.target }}.tar.gz -C dist .
+          gh release upload ${{ github.ref_name }} rednet-${{ matrix.target }}.tar.gz --clobber

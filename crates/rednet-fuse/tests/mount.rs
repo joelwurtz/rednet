@@ -47,7 +47,12 @@ fn tree_behaves_like_a_regular_disk() {
     )
     .expect("fs");
     fs.dir_ttl_ms = 0;
-        let Ok(session) = rednet_fuse::mount(Arc::new(fs), runtime.handle().clone(), mnt.path(), spool.path()) else {
+    let Ok(session) = rednet_fuse::mount(
+        Arc::new(fs),
+        runtime.handle().clone(),
+        mnt.path(),
+        spool.path(),
+    ) else {
         eprintln!("FUSE mount not permitted here: skipped");
         return;
     };
