@@ -545,6 +545,14 @@ impl Folder<'_> {
             return self.join(hash, op.author, time, *invite, accept, profile, device);
         }
 
+        // A new device of an existing member certifies itself: the master-key
+        // signature on the certificate is the proof.
+        if let Body::CertifyDevice(cert) = &op.body
+            && self.state.owner_of(op.author).is_none()
+        {
+            return self.self_certify(hash, op.author, time, cert);
+        }
+
         let author = self
             .state
             .owner_of(op.author)
@@ -851,6 +859,35 @@ impl Folder<'_> {
             time,
             by: profile.user,
             what: format!("\"{}\" joined", profile.name),
+        });
+        Ok(())
+    }
+
+    fn self_certify(
+        &mut self,
+        hash: OpHash,
+        author: DeviceId,
+        time: Time,
+        cert: &DeviceCert,
+    ) -> Result<(), &'static str> {
+        if cert.device != author || !cert.is_valid() {
+            return Err("invalid device certificate");
+        }
+        if let Some(before_revocation) = self.revoked.get(&cert.device)
+            && !before_revocation.contains(&hash)
+        {
+            return Err("device was revoked");
+        }
+        let member = self.member_mut(cert.user)?;
+        if !member.status.can_act() {
+            return Err("author is not an active member");
+        }
+        member.devices.insert(cert.device, cert.clone());
+        self.state.audit.push(AuditEntry {
+            op: hash,
+            time,
+            by: cert.user,
+            what: format!("device \"{}\" added", cert.name),
         });
         Ok(())
     }

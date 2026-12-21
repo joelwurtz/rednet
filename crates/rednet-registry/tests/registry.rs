@@ -623,3 +623,38 @@ fn tampered_operation_is_not_inserted() {
 
     assert!(!log.insert(op, T0 + 2));
 }
+
+#[test]
+fn a_new_device_certifies_itself_with_the_master_key() {
+    let (mut log, alice) = founded();
+    let laptop = DeviceKey::from_bytes([42; 32]);
+
+    log.append(
+        &laptop,
+        T0 + 1,
+        Body::CertifyDevice(alice.master.certify(laptop.id(), "laptop")),
+    );
+
+    assert!(
+        log.state(T0 + 2).expect("state").members[&alice.id()]
+            .devices
+            .contains_key(&laptop.id())
+    );
+}
+
+#[test]
+fn a_device_cannot_attach_itself_to_someone_else() {
+    let (mut log, alice) = founded();
+    let mallory = MasterSecret::from_bytes([66; 32]);
+    let device = DeviceKey::from_bytes([43; 32]);
+    let mut cert = mallory.certify(device.id(), "evil");
+    cert.user = alice.id();
+
+    log.append(&device, T0 + 1, Body::CertifyDevice(cert));
+
+    assert!(
+        !log.state(T0 + 2).expect("state").members[&alice.id()]
+            .devices
+            .contains_key(&device.id())
+    );
+}

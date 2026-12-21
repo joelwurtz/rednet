@@ -1,0 +1,1099 @@
+//! The daemon: one actor owning the node, the registry log and the
+//! transport, driven by network messages, a clock and local requests.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, anyhow, bail};
+use rednet_core::object::{self, Digest, ObjectKey, RegistryId};
+use rednet_core::placement::{FailureDomain, NodeId};
+use rednet_core::redundancy::RedundancyPolicy;
+use rednet_net::{Channel, Incoming, Relays, Transport, TransportConfig};
+use rednet_node::codec::{Snapshot, decode_message, encode_message};
+use rednet_node::{Event, Member, Node, NodeConfig, Output, QuotaId, Store};
+use rednet_registry::actions::{InviteSecret, genesis, revoke_device, verification_code};
+use rednet_registry::identity::{DeviceId, DeviceKey, MasterSecret, UserId, split_for_recovery};
+use rednet_registry::log::{OpLog, SyncMessage};
+use rednet_registry::op::{Body, OpHash, Params, Role, SignedOp};
+use rednet_registry::state::{State, Status};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::disk::DiskStore;
+
+const DAY: u64 = 86_400_000;
+
+/// Milliseconds since the Unix epoch.
+#[must_use]
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// How to start a daemon.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    /// Data directory.
+    pub dir: PathBuf,
+    /// Relay policy.
+    pub relays: Relays,
+    /// Address to listen on.
+    pub bind: Option<SocketAddr>,
+    /// Interval between periodic work.
+    pub tick: Duration,
+}
+
+impl DaemonConfig {
+    /// Default settings for a data directory.
+    #[must_use]
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            relays: Relays::Public,
+            bind: None,
+            tick: Duration::from_secs(1),
+        }
+    }
+}
+
+/// Request from the local user (CLI, file system).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    /// Node, registry and quota overview.
+    Status,
+    /// Creates a registry with this device as founder.
+    Create {
+        /// Registry name.
+        registry: String,
+        /// Founder's display name.
+        user: String,
+        /// This device's name.
+        device: String,
+    },
+    /// Creates an invitation link (admins).
+    Invite {
+        /// Invite as admin.
+        admin: bool,
+        /// Require confirmation with a verification code.
+        confirm: bool,
+        /// Validity in hours.
+        valid_hours: u32,
+    },
+    /// Joins a registry from an invitation link, creating a new identity.
+    Join {
+        /// Invitation link.
+        link: String,
+        /// Display name.
+        user: String,
+        /// This device's name.
+        device: String,
+    },
+    /// Adds this device to an existing identity.
+    JoinDevice {
+        /// Address of any member device.
+        peer: String,
+        /// The user's 24-word phrase.
+        mnemonic: String,
+        /// This device's name.
+        device: String,
+    },
+    /// Confirms a pending member (admins).
+    Confirm {
+        /// Member (hex user id).
+        user: String,
+    },
+    /// Grants or removes the admin role.
+    SetRole {
+        /// Member (hex).
+        user: String,
+        /// Whether they should be admin.
+        admin: bool,
+    },
+    /// Excludes a member (delayed).
+    Exclude {
+        /// Member (hex).
+        user: String,
+    },
+    /// Cancels a pending destructive action.
+    Cancel {
+        /// Operation (hex).
+        op: String,
+    },
+    /// Announces this user's departure.
+    Leave,
+    /// Purges a departed member's data (delayed).
+    Purge {
+        /// Member (hex).
+        user: String,
+    },
+    /// Changes registry settings.
+    SetParams {
+        /// New settings.
+        params: Params,
+    },
+    /// Declares this device as a storage node.
+    RegisterNode {
+        /// Failure domain.
+        domain: String,
+        /// Space reserved.
+        capacity_bytes: u64,
+    },
+    /// Stops storing for the registry.
+    RetireNode,
+    /// Revokes one of this user's devices (needs the master phrase).
+    RevokeDevice {
+        /// Device (hex).
+        device: String,
+        /// The user's 24-word phrase.
+        mnemonic: String,
+    },
+    /// Gives quota to another member.
+    Delegate {
+        /// Member (hex).
+        to: String,
+        /// Bytes.
+        bytes: u64,
+    },
+    /// Configures social recovery (needs the master phrase).
+    SetRecovery {
+        /// Shares needed.
+        threshold: u8,
+        /// Holders (hex user ids).
+        holders: Vec<String>,
+        /// The user's 24-word phrase.
+        mnemonic: String,
+    },
+    /// Registry audit log.
+    Audit,
+    /// Stops the daemon.
+    Shutdown,
+    /// Stores a file of at most 64 MiB as one object; returns its reference.
+    PutFile {
+        /// File to read.
+        path: String,
+    },
+    /// Reads back an object stored with `PutFile`.
+    GetFile {
+        /// Reference returned by `PutFile`.
+        reference: String,
+        /// File to write.
+        path: String,
+    },
+}
+
+/// Persistent identity of this device.
+#[derive(Serialize, Deserialize)]
+struct Identity {
+    device: [u8; 32],
+    user: Option<[u8; 32]>,
+    /// Data keys derived from the master secret; the master signing key
+    /// itself is never stored.
+    tree: [u8; 32],
+    chunking: [u8; 32],
+    dedup: [u8; 32],
+    exchange: [u8; 32],
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.device.zeroize();
+        self.tree.zeroize();
+        self.chunking.zeroize();
+        self.dedup.zeroize();
+        self.exchange.zeroize();
+    }
+}
+
+/// Handle to a running daemon.
+#[derive(Clone, Debug)]
+pub struct Daemon {
+    requests: mpsc::Sender<(Request, Reply)>,
+    node: NodeId,
+    address: String,
+}
+
+impl Daemon {
+    /// Starts a daemon on `config.dir`.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the data directory or the network cannot be set up.
+    pub async fn start(config: DaemonConfig) -> anyhow::Result<Self> {
+        fs::create_dir_all(&config.dir).context("cannot create data directory")?;
+        let identity = load_identity(&config.dir)?;
+        let (transport, incoming) = Transport::bind(TransportConfig {
+            secret: identity.device,
+            relays: config.relays.clone(),
+            bind: config.bind,
+        })
+        .await?;
+        transport.online().await;
+        let node_id = transport.id();
+        let address = transport.address();
+        let store = DiskStore::open(&config.dir.join("fragments"))?;
+        let log = load_log(&config.dir)?;
+        let registry = log
+            .registry()
+            .map(RegistryId::from_bytes)
+            .unwrap_or(RegistryId::from_bytes([0; 32]));
+        let mut node = Node::new(
+            node_id,
+            NodeConfig::new(registry),
+            store,
+            identity.device,
+            now_ms(),
+        );
+        if let Ok(bytes) = fs::read(config.dir.join("node.snapshot"))
+            && let Ok(snapshot) = Snapshot::from_bytes(&bytes)
+        {
+            node.restore(snapshot);
+        }
+        let persisted: BTreeSet<OpHash> = log.iter().map(SignedOp::hash).collect();
+        let (tx, rx) = mpsc::channel(64);
+        let mut actor = Actor {
+            dir: config.dir.clone(),
+            identity,
+            transport,
+            node,
+            log,
+            persisted,
+            peers: BTreeMap::new(),
+            puts: BTreeMap::new(),
+            gets: BTreeMap::new(),
+            last_snapshot: Vec::new(),
+            last_sync: 0,
+            pending_join: None,
+            pending_device: None,
+            sync_every: u64::try_from(config.tick.as_millis() * 5).unwrap_or(5_000),
+        };
+        actor.peers.insert(node_id, address.clone());
+        actor.refresh();
+        tokio::spawn(actor.run(rx, incoming, config.tick));
+        Ok(Self {
+            requests: tx,
+            node: node_id,
+            address,
+        })
+    }
+
+    /// This node's identifier.
+    #[must_use]
+    pub fn node_id(&self) -> NodeId {
+        self.node
+    }
+
+    /// Address to give to peers.
+    #[must_use]
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// Runs a request.
+    ///
+    /// # Errors
+    ///
+    /// Returns the request's error message.
+    pub async fn request(&self, request: Request) -> Result<Value, String> {
+        let (tx, rx) = oneshot::channel();
+        self.requests
+            .send((request, tx))
+            .await
+            .map_err(|_| "daemon stopped".to_owned())?;
+        rx.await.map_err(|_| "daemon stopped".to_owned())?
+    }
+}
+
+fn load_identity(dir: &Path) -> anyhow::Result<Identity> {
+    let path = dir.join("identity");
+    if let Ok(bytes) = fs::read(&path) {
+        return postcard::from_bytes(&bytes).context("corrupted identity file");
+    }
+    let identity = Identity {
+        device: DeviceKey::generate().to_bytes(),
+        user: None,
+        tree: [0; 32],
+        chunking: [0; 32],
+        dedup: [0; 32],
+        exchange: [0; 32],
+    };
+    save_identity(dir, &identity)?;
+    Ok(identity)
+}
+
+fn save_identity(dir: &Path, identity: &Identity) -> anyhow::Result<()> {
+    let path = dir.join("identity");
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, postcard::to_stdvec(identity)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Registry operations are appended to `registry.log` as
+/// `[u32 length][u64 first seen][operation bytes]` records.
+fn load_log(dir: &Path) -> anyhow::Result<OpLog> {
+    let mut log = OpLog::new();
+    let Ok(bytes) = fs::read(dir.join("registry.log")) else {
+        return Ok(log);
+    };
+    let mut rest = bytes.as_slice();
+    while rest.len() >= 12 {
+        let len = usize::try_from(u32::from_be_bytes(rest[..4].try_into()?))?;
+        let seen = u64::from_be_bytes(rest[4..12].try_into()?);
+        let Some(op) = rest.get(12..12 + len) else {
+            break;
+        };
+        if let Ok(op) = SignedOp::from_bytes(op) {
+            log.insert(op, seen);
+        }
+        rest = &rest[12 + len..];
+    }
+    Ok(log)
+}
+
+fn hex32(s: &str) -> anyhow::Result<[u8; 32]> {
+    hex::decode(s.trim())?
+        .try_into()
+        .map_err(|_| anyhow!("expected 32 bytes of hex"))
+}
+
+/// Where to send the answer to a request.
+type Reply = oneshot::Sender<Result<Value, String>>;
+
+/// Messages on the registry channel.
+#[derive(Serialize, Deserialize)]
+enum RegistryWire {
+    Sync(Vec<u8>),
+    Peers(Vec<String>),
+}
+
+struct Actor {
+    dir: PathBuf,
+    identity: Identity,
+    transport: Transport,
+    node: Node<DiskStore>,
+    log: OpLog,
+    persisted: BTreeSet<OpHash>,
+    /// Known addresses of member devices.
+    peers: BTreeMap<NodeId, String>,
+    puts: BTreeMap<Digest, (Reply, [u8; 32])>,
+    gets: BTreeMap<Digest, (Reply, [u8; 32], String)>,
+    last_snapshot: Vec<u8>,
+    last_sync: u64,
+    /// Join operation to append once the registry log has arrived.
+    pending_join: Option<(RegistryId, Body)>,
+    /// Device certificate to append once the registry log has arrived.
+    pending_device: Option<Body>,
+    sync_every: u64,
+}
+
+impl Actor {
+    async fn run(
+        mut self,
+        mut requests: mpsc::Receiver<(Request, Reply)>,
+        mut incoming: mpsc::Receiver<Incoming>,
+        tick: Duration,
+    ) {
+        let mut ticker = tokio::time::interval(tick);
+        loop {
+            tokio::select! {
+                Some((request, reply)) = requests.recv() => {
+                    if matches!(request, Request::Shutdown) {
+                        self.persist();
+                        self.transport.close().await;
+                        let _ = reply.send(Ok(Value::Null));
+                        break;
+                    }
+                    self.on_request(request, reply);
+                }
+                Some(message) = incoming.recv() => self.on_incoming(message),
+                _ = ticker.tick() => self.on_tick(),
+                else => break,
+            }
+            self.dispatch();
+            self.persist();
+        }
+    }
+
+    fn device(&self) -> DeviceKey {
+        DeviceKey::from_bytes(self.identity.device)
+    }
+
+    fn user(&self) -> Option<UserId> {
+        self.identity.user.map(UserId)
+    }
+
+    fn state(&self) -> Option<State> {
+        self.log.state(now_ms()).ok()
+    }
+
+    /// Pushes the registry state into the node.
+    fn refresh(&mut self) {
+        let Some(state) = self.state() else { return };
+        let me = DeviceId(*self.node.id().as_bytes());
+        let mut members = Vec::new();
+        for member in state.members.values().filter(|m| m.status.keeps_data()) {
+            for device in member.devices.keys() {
+                let storage = state.nodes.get(device);
+                members.push(Member {
+                    node: NodeId::from_bytes(device.0),
+                    domain: FailureDomain::new(storage.map_or_else(
+                        || format!("device-{}", hex::encode(device.0)),
+                        |n| n.domain.clone(),
+                    )),
+                    reliable: storage.is_some(),
+                });
+            }
+        }
+        self.node.set_members(members);
+        let params = &state.params;
+        let config = self.node.config_mut();
+        config.registry = state.id;
+        config.policy =
+            RedundancyPolicy::new(params.tolerated_loss_percent, params.min_tolerated_losses)
+                .unwrap_or_default();
+        config.capacity_bytes = state.nodes.get(&me).map_or(0, |n| n.capacity_bytes);
+        config.dead_after = u64::from(params.dead_after_days) * DAY;
+        config.reliable_uptime_percent = params.reliable_uptime_percent;
+        config.audit_every = DAY / u64::from(params.audits_per_day.max(1));
+        if let Some(user) = self.identity.user {
+            config.quota = QuotaId(user);
+        }
+        let threshold = params.reliable_uptime_percent;
+        let usable = self.node.plan().map_or(0, |p| p.usable_percent());
+        let quotas: BTreeMap<QuotaId, u64> = state
+            .members
+            .iter()
+            .filter(|(_, m)| m.status.keeps_data())
+            .map(|(user, _)| {
+                let quota = state.quota(*user, usable, |d| {
+                    self.node
+                        .uptime_percent(NodeId::from_bytes(d.0))
+                        .is_none_or(|u| u >= threshold)
+                });
+                (QuotaId(user.0), quota)
+            })
+            .collect();
+        self.node.set_quotas(Some(quotas));
+        for (user, member) in &state.members {
+            if member.status == Status::Purged {
+                self.node.purge_quota(QuotaId(user.0));
+            }
+        }
+    }
+
+    fn member_devices(&self) -> Vec<NodeId> {
+        let Some(state) = self.state() else {
+            return self.peers.keys().copied().collect();
+        };
+        state
+            .members
+            .values()
+            .flat_map(|m| m.devices.keys())
+            .map(|d| NodeId::from_bytes(d.0))
+            .filter(|n| *n != self.node.id())
+            .collect()
+    }
+
+    fn send_registry(&self, to: NodeId, wire: &RegistryWire) {
+        let Ok(bytes) = postcard::to_stdvec(wire) else {
+            return;
+        };
+        let transport = self.transport.clone();
+        tokio::spawn(async move {
+            if let Err(e) = transport.send(to, Channel::Registry, &bytes).await {
+                tracing::debug!(error = %e, "registry message not delivered");
+            }
+        });
+    }
+
+    fn send_sync(&self, to: NodeId, message: &SyncMessage) {
+        if let Ok(bytes) = postcard::to_stdvec(message) {
+            self.send_registry(to, &RegistryWire::Sync(bytes));
+        }
+    }
+
+    fn on_tick(&mut self) {
+        let now = now_ms();
+        self.node.tick(now);
+        if now.saturating_sub(self.last_sync) >= self.sync_every {
+            self.last_sync = now;
+            self.refresh();
+            let heads = self.log.advertise();
+            let peers: Vec<String> = self.peers.values().cloned().collect();
+            for device in self.member_devices() {
+                self.send_sync(device, &heads);
+                self.send_registry(device, &RegistryWire::Peers(peers.clone()));
+            }
+        }
+    }
+
+    fn on_incoming(&mut self, message: Incoming) {
+        match message.channel {
+            Channel::Node => {
+                // Only registry members take part in the storage protocol.
+                if !self.member_devices().contains(&message.from) {
+                    return;
+                }
+                if let Ok(decoded) = decode_message(&message.payload) {
+                    self.node.handle(now_ms(), message.from, decoded);
+                }
+            }
+            Channel::Registry => {
+                let Ok(wire) = postcard::from_bytes::<RegistryWire>(&message.payload) else {
+                    return;
+                };
+                match wire {
+                    RegistryWire::Peers(addresses) => {
+                        for address in addresses {
+                            if let Ok(id) = self.transport.add_address(&address)
+                                && id != self.node.id()
+                            {
+                                self.peers.insert(id, address);
+                            }
+                        }
+                    }
+                    RegistryWire::Sync(bytes) => {
+                        let Ok(sync) = postcard::from_bytes::<SyncMessage>(&bytes) else {
+                            return;
+                        };
+                        self.on_sync(message.from, sync);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_sync(&mut self, from: NodeId, sync: SyncMessage) {
+        let before = self.log.len();
+        let replies = match &sync {
+            // A newcomer knows nothing: send the whole log at once.
+            SyncMessage::Heads(heads) if heads.is_empty() && !self.log.is_empty() => {
+                vec![SyncMessage::Ops(self.log.iter().cloned().collect())]
+            }
+            SyncMessage::Heads(heads) => {
+                let mut replies = self.log.sync(sync.clone(), now_ms());
+                // Tell a peer that lags behind what we have.
+                if heads.iter().all(|h| self.log.get(h).is_some()) && *heads != self.log.heads() {
+                    replies.push(self.log.advertise());
+                }
+                replies
+            }
+            _ => self.log.sync(sync, now_ms()),
+        };
+        for reply in &replies {
+            self.send_sync(from, reply);
+        }
+        if self.log.len() != before {
+            self.finish_joining();
+            self.refresh();
+        }
+    }
+
+    /// Appends a pending join or device certificate once the log is here.
+    fn finish_joining(&mut self) {
+        if let Some((registry, body)) = self.pending_join.take() {
+            let ready = self.log.registry() == Some(*registry.as_bytes())
+                && matches!(&body, Body::Join { invite, .. }
+                    if self.state().is_some_and(|s| s.invites.contains_key(invite)));
+            if ready {
+                if let Err(e) = self.append(body) {
+                    tracing::warn!(error = %e, "joining failed");
+                }
+            } else {
+                self.pending_join = Some((registry, body));
+            }
+        }
+        if let Some(body) = self.pending_device.take() {
+            let ready = matches!(&body, Body::CertifyDevice(cert)
+                if self.state().is_some_and(|s| s.members.contains_key(&cert.user)));
+            if ready {
+                if let Err(e) = self.append(body) {
+                    tracing::warn!(error = %e, "adding the device failed");
+                }
+            } else {
+                self.pending_device = Some(body);
+            }
+        }
+    }
+
+    /// Sends node outputs and resolves waiting requests.
+    fn dispatch(&mut self) {
+        for output in self.node.drain() {
+            match output {
+                Output::Send { to, message } => {
+                    let bytes = encode_message(&message);
+                    let transport = self.transport.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = transport.send(to, Channel::Node, &bytes).await {
+                            tracing::debug!(error = %e, "node message not delivered");
+                        }
+                    });
+                }
+                Output::Event(event) => self.on_event(event),
+            }
+        }
+    }
+
+    fn on_event(&mut self, event: Event) {
+        match event {
+            Event::Durable { object } => {
+                if let Some((reply, key)) = self.puts.remove(&object) {
+                    let reference =
+                        format!("{}:{}", hex::encode(object.as_bytes()), hex::encode(key));
+                    let _ = reply.send(Ok(json!({ "reference": reference })));
+                }
+            }
+            Event::QuotaExceeded { object } => {
+                if let Some((reply, _)) = self.puts.remove(&object) {
+                    let _ = reply.send(Err("quota exceeded".to_owned()));
+                }
+            }
+            Event::PutFailed { object } => {
+                if let Some((reply, _)) = self.puts.remove(&object) {
+                    let _ = reply.send(Err(
+                        "upload failed: not enough reachable storage nodes".to_owned()
+                    ));
+                }
+            }
+            Event::Fetched {
+                manifest,
+                fragments,
+            } => {
+                if let Some((reply, key, path)) = self.gets.remove(&manifest.id()) {
+                    let result = object::decode(&manifest, &fragments, &ObjectKey::from_bytes(key))
+                        .map_err(|e| e.to_string())
+                        .and_then(|bytes| {
+                            fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                            Ok(json!({ "bytes": bytes.len() }))
+                        });
+                    let _ = reply.send(result);
+                }
+            }
+            Event::FetchFailed { object } => {
+                if let Some((reply, _, _)) = self.gets.remove(&object) {
+                    let _ = reply.send(Err("object unreachable".to_owned()));
+                }
+            }
+            Event::Repaired { object, epoch } => {
+                tracing::info!(object = %hex::encode(object.as_bytes()), epoch, "repaired");
+            }
+            Event::Reencoded { object, scheme } => {
+                tracing::info!(object = %hex::encode(object.as_bytes()), ?scheme, "re-encoded");
+            }
+            Event::AuditFailed { peer, .. } => {
+                tracing::warn!(peer = %hex::encode(peer.as_bytes()), "proof of storage failed");
+            }
+        }
+    }
+
+    fn persist(&mut self) {
+        let new: Vec<&SignedOp> = self
+            .log
+            .iter()
+            .filter(|op| !self.persisted.contains(&op.hash()))
+            .collect();
+        if !new.is_empty() {
+            let mut bytes = Vec::new();
+            let mut hashes = Vec::new();
+            for op in new {
+                let encoded = op.to_bytes();
+                let seen = self.log.first_seen(&op.hash()).unwrap_or(0);
+                bytes.extend_from_slice(
+                    &u32::try_from(encoded.len())
+                        .unwrap_or(u32::MAX)
+                        .to_be_bytes(),
+                );
+                bytes.extend_from_slice(&seen.to_be_bytes());
+                bytes.extend_from_slice(&encoded);
+                hashes.push(op.hash());
+            }
+            use std::io::Write;
+            let written = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join("registry.log"))
+                .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_data()));
+            if written.is_ok() {
+                self.persisted.extend(hashes);
+            }
+        }
+        let snapshot = self.node.snapshot().to_bytes();
+        if snapshot != self.last_snapshot {
+            let path = self.dir.join("node.snapshot");
+            let tmp = path.with_extension("tmp");
+            if fs::write(&tmp, &snapshot)
+                .and_then(|()| fs::rename(&tmp, &path))
+                .is_ok()
+            {
+                self.last_snapshot = snapshot;
+            }
+        }
+    }
+
+    fn on_request(&mut self, request: Request, reply: Reply) {
+        match request {
+            Request::PutFile { path } => {
+                if let Err(e) = self.put_file(&path, reply) {
+                    tracing::debug!(error = %e, "put failed");
+                }
+            }
+            Request::GetFile { reference, path } => {
+                if let Err(e) = self.get_file(&reference, path, reply) {
+                    tracing::debug!(error = %e, "get failed");
+                }
+            }
+            other => {
+                let result = self.handle(other).map_err(|e| format!("{e:#}"));
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn put_file(
+        &mut self,
+        path: &str,
+        reply: Reply,
+    ) -> anyhow::Result<()> {
+        match self.start_put(path) {
+            Ok((id, key, true)) => {
+                self.puts.insert(id, (reply, key));
+            }
+            Ok((id, key, false)) => {
+                let reference = format!("{}:{}", hex::encode(id.as_bytes()), hex::encode(key));
+                let _ = reply.send(Ok(json!({ "reference": reference })));
+            }
+            Err(e) => {
+                let _ = reply.send(Err(format!("{e:#}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes and starts uploading a file. Returns the object, its key, and
+    /// whether an upload is in progress (false if already stored).
+    fn start_put(&mut self, path: &str) -> anyhow::Result<(Digest, [u8; 32], bool)> {
+        let data = fs::read(path).with_context(|| format!("cannot read {path}"))?;
+        let key = *blake3::keyed_hash(&self.identity.dedup, &data).as_bytes();
+        let scheme = self.node.plan()?.scheme();
+        let registry = self.state().ok_or_else(|| anyhow!("not in a registry"))?.id;
+        let (manifest, fragments) =
+            object::encode(registry, &data, &ObjectKey::from_bytes(key), scheme)?;
+        let id = manifest.id();
+        if self.node.catalog().contains_key(&id) {
+            return Ok((id, key, false));
+        }
+        self.node.put(manifest, fragments)?;
+        Ok((id, key, true))
+    }
+
+    fn get_file(
+        &mut self,
+        reference: &str,
+        path: String,
+        reply: Reply,
+    ) -> anyhow::Result<()> {
+        let parsed = reference
+            .split_once(':')
+            .ok_or_else(|| anyhow!("malformed reference"))
+            .and_then(|(o, k)| Ok((Digest::from_bytes(hex32(o)?), hex32(k)?)));
+        match parsed.and_then(|(object, key)| {
+            self.node.get(object)?;
+            Ok((object, key))
+        }) {
+            Ok((object, key)) => {
+                self.gets.insert(object, (reply, key, path));
+            }
+            Err(e) => {
+                let _ = reply.send(Err(format!("{e:#}")));
+            }
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, body: Body) -> anyhow::Result<SignedOp> {
+        if self.log.registry().is_none() {
+            bail!("this device is not in a registry");
+        }
+        let op = self.log.append(&self.device(), now_ms(), body);
+        let state = self
+            .state()
+            .ok_or_else(|| anyhow!("registry state unavailable"))?;
+        if let Some((_, reason)) = state.rejected.iter().find(|(h, _)| *h == op.hash()) {
+            bail!("refused by the registry: {reason}");
+        }
+        self.refresh();
+        for device in self.member_devices() {
+            self.send_sync(device, &self.log.advertise());
+        }
+        Ok(op)
+    }
+
+    fn adopt(&mut self, master: &MasterSecret) -> anyhow::Result<()> {
+        self.identity.user = Some(master.user_id().0);
+        self.identity.tree = master.tree_key();
+        self.identity.chunking = master.chunking_secret();
+        self.identity.dedup = master.dedup_key();
+        self.identity.exchange = master.exchange_secret().to_bytes();
+        save_identity(&self.dir, &self.identity)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle(&mut self, request: Request) -> anyhow::Result<Value> {
+        match request {
+            Request::Status => Ok(self.status()),
+            Request::Create {
+                registry,
+                user,
+                device,
+            } => {
+                if self.log.registry().is_some() {
+                    bail!("this device already belongs to a registry");
+                }
+                let master = MasterSecret::generate();
+                let op = genesis(
+                    &registry,
+                    &master,
+                    &user,
+                    &self.device(),
+                    &device,
+                    Params::default(),
+                    now_ms(),
+                );
+                self.log.insert(op, now_ms());
+                self.adopt(&master)?;
+                self.refresh();
+                let id = self.log.registry().map(hex::encode).unwrap_or_default();
+                Ok(json!({ "registry": id, "mnemonic": master.mnemonic() }))
+            }
+            Request::Invite {
+                admin,
+                confirm,
+                valid_hours,
+            } => {
+                let secret = InviteSecret::generate();
+                let role = if admin { Role::Admin } else { Role::User };
+                let expires = now_ms() + u64::from(valid_hours) * 3_600_000;
+                self.append(secret.invite(role, expires, confirm))?;
+                let registry = self.log.registry().map(hex::encode).unwrap_or_default();
+                let link = format!(
+                    "rednet:{registry}:{}:{}",
+                    hex::encode(secret.as_bytes()),
+                    self.transport.address()
+                );
+                Ok(json!({ "link": link, "public": hex::encode(secret.public()) }))
+            }
+            Request::Join { link, user, device } => {
+                if self.log.registry().is_some() {
+                    bail!("this device already belongs to a registry");
+                }
+                let mut parts = link.splitn(4, ':');
+                let (Some("rednet"), Some(registry), Some(secret), Some(peer)) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    bail!("malformed invitation link");
+                };
+                let registry = RegistryId::from_bytes(hex32(registry)?);
+                let secret = InviteSecret::from_bytes(hex32(secret)?);
+                let peer_id = self.transport.add_address(peer)?;
+                self.peers.insert(peer_id, peer.to_owned());
+                let master = MasterSecret::generate();
+                self.adopt(&master)?;
+                let body = secret.join(registry, &master, &user, &self.device(), &device);
+                // The join is appended once the log has arrived from the peer.
+                self.pending_join = Some((registry, body));
+                self.send_sync(peer_id, &SyncMessage::Heads(Vec::new()));
+                let code = verification_code(secret.public(), master.user_id());
+                Ok(json!({
+                    "mnemonic": master.mnemonic(),
+                    "user": hex::encode(master.user_id().0),
+                    "verification_code": format!("{code:06}"),
+                }))
+            }
+            Request::JoinDevice {
+                peer,
+                mnemonic,
+                device,
+            } => {
+                if self.log.registry().is_some() {
+                    bail!("this device already belongs to a registry");
+                }
+                let master = MasterSecret::from_mnemonic(&mnemonic)?;
+                let peer_id = self.transport.add_address(&peer)?;
+                self.peers.insert(peer_id, peer.clone());
+                self.adopt(&master)?;
+                let cert = master.certify(self.device().id(), &device);
+                self.pending_device = Some(Body::CertifyDevice(cert));
+                self.send_sync(peer_id, &SyncMessage::Heads(Vec::new()));
+                Ok(json!({ "user": hex::encode(master.user_id().0) }))
+            }
+            Request::Confirm { user } => self.simple(Body::Confirm {
+                user: UserId(hex32(&user)?),
+            }),
+            Request::SetRole { user, admin } => self.simple(Body::SetRole {
+                user: UserId(hex32(&user)?),
+                role: if admin { Role::Admin } else { Role::User },
+            }),
+            Request::Exclude { user } => self.simple(Body::Exclude {
+                user: UserId(hex32(&user)?),
+            }),
+            Request::Cancel { op } => self.simple(Body::Cancel {
+                op: OpHash(hex32(&op)?),
+            }),
+            Request::Leave => self.simple(Body::Leave),
+            Request::Purge { user } => self.simple(Body::Purge {
+                user: UserId(hex32(&user)?),
+            }),
+            Request::SetParams { params } => self.simple(Body::SetParams(params)),
+            Request::RegisterNode {
+                domain,
+                capacity_bytes,
+            } => self.simple(Body::RegisterNode {
+                device: self.device().id(),
+                domain,
+                capacity_bytes,
+            }),
+            Request::RetireNode => self.simple(Body::RetireNode {
+                device: self.device().id(),
+            }),
+            Request::RevokeDevice { device, mnemonic } => {
+                let master = MasterSecret::from_mnemonic(&mnemonic)?;
+                let registry = self.state().ok_or_else(|| anyhow!("not in a registry"))?.id;
+                self.simple(revoke_device(registry, &master, DeviceId(hex32(&device)?)))
+            }
+            Request::Delegate { to, bytes } => self.simple(Body::Delegate {
+                to: UserId(hex32(&to)?),
+                bytes,
+            }),
+            Request::SetRecovery {
+                threshold,
+                holders,
+                mnemonic,
+            } => {
+                let master = MasterSecret::from_mnemonic(&mnemonic)?;
+                let state = self.state().ok_or_else(|| anyhow!("not in a registry"))?;
+                let profiles = holders
+                    .iter()
+                    .map(|h| {
+                        let user = UserId(hex32(h)?);
+                        state
+                            .members
+                            .get(&user)
+                            .map(|m| m.profile.clone())
+                            .ok_or_else(|| anyhow!("unknown member {h}"))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let shares = split_for_recovery(&master, threshold, &profiles)?;
+                self.simple(Body::SetRecovery { threshold, shares })
+            }
+            Request::Audit => {
+                let state = self.state().ok_or_else(|| anyhow!("not in a registry"))?;
+                let names: BTreeMap<UserId, String> = state
+                    .members
+                    .iter()
+                    .map(|(u, m)| (*u, m.profile.name.clone()))
+                    .collect();
+                Ok(Value::Array(
+                    state
+                        .audit
+                        .iter()
+                        .map(|a| {
+                            json!({
+                                "op": hex::encode(a.op.0),
+                                "time": a.time,
+                                "by": names.get(&a.by).cloned().unwrap_or_default(),
+                                "what": a.what,
+                            })
+                        })
+                        .collect(),
+                ))
+            }
+            Request::PutFile { .. } | Request::GetFile { .. } | Request::Shutdown => {
+                bail!("handled by the event loop")
+            }
+        }
+    }
+
+    fn simple(&mut self, body: Body) -> anyhow::Result<Value> {
+        let op = self.append(body)?;
+        Ok(json!({ "op": hex::encode(op.hash().0) }))
+    }
+
+    fn status(&self) -> Value {
+        let mut status = json!({
+            "node": hex::encode(self.node.id().as_bytes()),
+            "address": self.transport.address(),
+            "hosted_objects": self.node.hosted().len(),
+            "own_objects": self.node.catalog().len(),
+            "stored_bytes": self.node.store().used_bytes(),
+        });
+        let Some(state) = self.state() else {
+            return status;
+        };
+        let plan = self.node.plan().ok();
+        let members: Vec<Value> = state
+            .members
+            .iter()
+            .map(|(user, m)| {
+                json!({
+                    "user": hex::encode(user.0),
+                    "name": m.profile.name,
+                    "role": format!("{:?}", m.role),
+                    "status": format!("{:?}", m.status),
+                    "devices": m.devices.values().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let nodes: Vec<Value> = state
+            .nodes
+            .iter()
+            .map(|(device, n)| {
+                json!({
+                    "device": hex::encode(device.0),
+                    "domain": n.domain,
+                    "capacity_bytes": n.capacity_bytes,
+                    "uptime_percent": self.node.uptime_percent(NodeId::from_bytes(device.0)),
+                })
+            })
+            .collect();
+        let pending: Vec<Value> = state
+            .pending
+            .iter()
+            .map(|(op, p)| json!({ "op": hex::encode(op.0), "action": format!("{:?}", p.action), "effective_at": p.effective_at }))
+            .collect();
+        let quota = self.user().map(|u| {
+            let usable = plan.map_or(0, |p| p.usable_percent());
+            json!({
+                "quota_bytes": state.quota(u, usable, |_| true),
+                "used_bytes": self.node.usage(QuotaId(u.0)),
+            })
+        });
+        status["registry"] = json!({
+            "id": hex::encode(state.id.as_bytes()),
+            "name": state.name,
+            "members": members,
+            "nodes": nodes,
+            "pending": pending,
+            "single_admin_warning": state.has_single_admin(),
+            "redundancy": plan.map(|p| json!({
+                "scheme": format!("{:?}", p.scheme()),
+                "tolerated_losses": p.tolerated_losses(),
+                "usable_percent": p.usable_percent(),
+                "degraded": p.is_degraded(),
+            })),
+        });
+        status["quota"] = quota.unwrap_or(Value::Null);
+        status
+    }
+}

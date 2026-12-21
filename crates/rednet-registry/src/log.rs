@@ -65,6 +65,12 @@ impl OpLog {
         self.ops.is_empty()
     }
 
+    /// When this node first saw an operation.
+    #[must_use]
+    pub fn first_seen(&self, hash: &OpHash) -> Option<Time> {
+        self.first_seen.get(hash).copied()
+    }
+
     /// An operation by hash.
     #[must_use]
     pub fn get(&self, hash: &OpHash) -> Option<&SignedOp> {

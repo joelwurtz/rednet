@@ -1,0 +1,271 @@
+//! `rednet`: command line for the local rednet daemon.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use serde_json::{Value, json};
+
+/// Drives the local rednet daemon (`rednetd`).
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Data directory of the daemon.
+    #[arg(long, env = "REDNET_DIR", default_value = "~/.rednet")]
+    dir: String,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Shows the node, the registry and your quota.
+    Status,
+    /// Creates a registry; prints your 24-word recovery phrase.
+    Create {
+        /// Registry name.
+        name: String,
+        /// Your display name.
+        #[arg(long)]
+        user: String,
+        /// This device's name.
+        #[arg(long, default_value = "device")]
+        device: String,
+    },
+    /// Creates a single-use invitation link (admins).
+    Invite {
+        /// Make the new member an admin.
+        #[arg(long)]
+        admin: bool,
+        /// Require confirming the member with a verification code.
+        #[arg(long)]
+        confirm: bool,
+        /// Validity in hours.
+        #[arg(long, default_value_t = 48)]
+        hours: u32,
+    },
+    /// Joins a registry; prints your 24-word recovery phrase.
+    Join {
+        /// Invitation link.
+        link: String,
+        /// Your display name.
+        #[arg(long)]
+        user: String,
+        /// This device's name.
+        #[arg(long, default_value = "device")]
+        device: String,
+    },
+    /// Adds this device to your identity (asks for your recovery phrase).
+    AddDevice {
+        /// Address of any member device (see `status`).
+        peer: String,
+        /// This device's name.
+        #[arg(long, default_value = "device")]
+        device: String,
+    },
+    /// Confirms a member who joined with a confirmation invitation.
+    Confirm {
+        /// Member id (see `status`).
+        user: String,
+    },
+    /// Grants (or with --revoke, removes) the admin role.
+    Admin {
+        /// Member id.
+        user: String,
+        /// Remove the role instead (delayed).
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// Excludes a member (takes effect after the opposition delay).
+    Exclude {
+        /// Member id.
+        user: String,
+    },
+    /// Cancels another admin's pending destructive action.
+    Cancel {
+        /// Operation id (see `status`).
+        op: String,
+    },
+    /// Announces your departure (data stays during the notice period).
+    Leave,
+    /// Purges a departed or excluded member's data (delayed).
+    Purge {
+        /// Member id.
+        user: String,
+    },
+    /// Declares this device as a storage node.
+    Serve {
+        /// Failure domain, e.g. your home ("maison-dupont").
+        #[arg(long)]
+        domain: String,
+        /// Space to give, e.g. 500G, 2T.
+        #[arg(long)]
+        capacity: String,
+    },
+    /// Stops storing data for the registry on this device.
+    Retire,
+    /// Revokes one of your devices (asks for your recovery phrase).
+    RevokeDevice {
+        /// Device id.
+        device: String,
+    },
+    /// Gives part of your quota to another member, e.g. 200G.
+    Give {
+        /// Member id.
+        to: String,
+        /// Amount.
+        amount: String,
+    },
+    /// Splits your recovery phrase among members (asks for it).
+    Recovery {
+        /// Shares needed to recover.
+        #[arg(long)]
+        threshold: u8,
+        /// Member ids keeping a share.
+        holders: Vec<String>,
+    },
+    /// Shows the registry audit log.
+    Audit,
+    /// Stores a file (up to 64 MiB); prints a reference to read it back.
+    Put {
+        /// File.
+        path: PathBuf,
+    },
+    /// Reads back a file stored with `put`.
+    Get {
+        /// Reference printed by `put`.
+        reference: String,
+        /// Where to write it.
+        path: PathBuf,
+    },
+    /// Stops the daemon.
+    Stop,
+}
+
+fn parse_size(text: &str) -> anyhow::Result<u64> {
+    let text = text.trim().to_ascii_uppercase();
+    let (number, unit) = text.split_at(
+        text.find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len()),
+    );
+    let number: u64 = number.parse().context("invalid size")?;
+    let factor: u64 = match unit.trim_end_matches('B') {
+        "" => 1,
+        "K" => 1 << 10,
+        "M" => 1 << 20,
+        "G" => 1 << 30,
+        "T" => 1 << 40,
+        other => bail!("unknown size unit {other}"),
+    };
+    number.checked_mul(factor).context("size too large")
+}
+
+fn ask_mnemonic() -> anyhow::Result<String> {
+    eprint!("Recovery phrase (24 words): ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_owned())
+}
+
+fn absolute(path: &std::path::Path) -> anyhow::Result<String> {
+    Ok(std::path::absolute(path)?.display().to_string())
+}
+
+fn request(command: Command) -> anyhow::Result<Value> {
+    Ok(match command {
+        Command::Status => json!({ "cmd": "status" }),
+        Command::Create { name, user, device } => {
+            json!({ "cmd": "create", "registry": name, "user": user, "device": device })
+        }
+        Command::Invite {
+            admin,
+            confirm,
+            hours,
+        } => json!({ "cmd": "invite", "admin": admin, "confirm": confirm, "valid_hours": hours }),
+        Command::Join { link, user, device } => {
+            json!({ "cmd": "join", "link": link, "user": user, "device": device })
+        }
+        Command::AddDevice { peer, device } => {
+            json!({ "cmd": "join_device", "peer": peer, "mnemonic": ask_mnemonic()?, "device": device })
+        }
+        Command::Confirm { user } => json!({ "cmd": "confirm", "user": user }),
+        Command::Admin { user, revoke } => {
+            json!({ "cmd": "set_role", "user": user, "admin": !revoke })
+        }
+        Command::Exclude { user } => json!({ "cmd": "exclude", "user": user }),
+        Command::Cancel { op } => json!({ "cmd": "cancel", "op": op }),
+        Command::Leave => json!({ "cmd": "leave" }),
+        Command::Purge { user } => json!({ "cmd": "purge", "user": user }),
+        Command::Serve { domain, capacity } => {
+            json!({ "cmd": "register_node", "domain": domain, "capacity_bytes": parse_size(&capacity)? })
+        }
+        Command::Retire => json!({ "cmd": "retire_node" }),
+        Command::RevokeDevice { device } => {
+            json!({ "cmd": "revoke_device", "device": device, "mnemonic": ask_mnemonic()? })
+        }
+        Command::Give { to, amount } => {
+            json!({ "cmd": "delegate", "to": to, "bytes": parse_size(&amount)? })
+        }
+        Command::Recovery { threshold, holders } => {
+            json!({ "cmd": "set_recovery", "threshold": threshold, "holders": holders, "mnemonic": ask_mnemonic()? })
+        }
+        Command::Audit => json!({ "cmd": "audit" }),
+        Command::Put { path } => json!({ "cmd": "put_file", "path": absolute(&path)? }),
+        Command::Get { reference, path } => {
+            json!({ "cmd": "get_file", "reference": reference, "path": absolute(&path)? })
+        }
+        Command::Stop => json!({ "cmd": "shutdown" }),
+    })
+}
+
+fn expand(dir: &str) -> PathBuf {
+    match (dir.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(dir),
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let socket = expand(&cli.dir).join("rednetd.sock");
+    let message = request(cli.command)?;
+    let mut stream = UnixStream::connect(&socket).with_context(|| {
+        format!(
+            "cannot reach rednetd at {} (is it running?)",
+            socket.display()
+        )
+    })?;
+    writeln!(stream, "{message}")?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply)?;
+    let reply: Value = serde_json::from_str(&reply).context("invalid reply from rednetd")?;
+    if let Some(error) = reply.get("error") {
+        bail!("{}", error.as_str().unwrap_or("unknown error"));
+    }
+    let mut value = reply["ok"].clone();
+    if let Some(words) = value.as_object_mut().and_then(|o| o.remove("mnemonic")) {
+        eprintln!(
+            "Write down your recovery phrase and keep it offline. It is the only way to recover your data:\n"
+        );
+        eprintln!("    {}\n", words.as_str().unwrap_or_default());
+    }
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_accept_common_units() {
+        assert_eq!(parse_size("500G").ok(), Some(500 << 30));
+        assert_eq!(parse_size("2T").ok(), Some(2 << 40));
+        assert_eq!(parse_size("10mb").ok(), Some(10 << 20));
+        assert_eq!(parse_size("1234").ok(), Some(1234));
+        assert!(parse_size("12X").is_err());
+    }
+}

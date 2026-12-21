@@ -9,7 +9,9 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+postcard.workspace = true
 rednet-core = { path = "../rednet-core" }
+serde.workspace = true
 thiserror.workspace = true
 
 [lints]

@@ -268,6 +268,15 @@ Les lectures ne sont pas tracées de façon fiable (voir 2.3).
 - **Relais publics d'iroh par défaut** ; chaque registre peut configurer son **propre relais**.
 - Le relais ne voit pas le contenu, mais voit IP et volumes.
 
+### 11.1 Démon et transport
+
+- L'identifiant réseau d'un nœud (clé iroh) **est** sa clé d'appareil ed25519 : `NodeId` = `DeviceId`. Les connexions QUIC sont authentifiées par cette clé, un message ne peut donc pas usurper l'identité d'un autre nœud.
+- Chaque message voyage sur son propre flux QUIC unidirectionnel, préfixé d'un octet de canal (protocole de stockage / synchronisation du registre).
+- Le protocole de stockage n'est accepté que de la part d'appareils membres ; les opérations du registre (signées) sont acceptées de tous, ce qui permet à un nouveau venu de se synchroniser.
+- **Découverte des pairs** : le lien d'invitation contient l'adresse de l'invitant ; chaque nœud diffuse ensuite périodiquement les adresses qu'il connaît. Avec les relais publics, la découverte DNS d'iroh publie l'adresse du nœud (clé publique + adresses), jamais de contenu.
+- **Secrets sur l'appareil** : la clé d'appareil et les clés de *données* dérivées de la clé maître (arborescence, découpage, déduplication, échange) sont stockées dans un fichier `0600`. La **clé maître de signature n'est jamais stockée** : la phrase de 24 mots est redemandée pour les opérations qui l'exigent (révocation d'appareil, récupération sociale, ajout d'appareil).
+- Le démon expose une API locale (socket Unix `0600`, une requête JSON par ligne) utilisée par la commande `rednet` et le système de fichiers.
+
 ## 12. Stack technique
 
 | Besoin | Choix |

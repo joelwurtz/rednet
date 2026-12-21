@@ -1,0 +1,18 @@
+[package]
+name = "rednet-net"
+description = "rednet network transport over iroh (QUIC, NAT traversal, relays)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+iroh.workspace = true
+rednet-core = { path = "../rednet-core" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

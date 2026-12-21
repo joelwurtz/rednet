@@ -1,0 +1,32 @@
+[package]
+name = "rednetd"
+description = "rednet daemon: runs a node, syncs the registry, serves the local control API"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+clap.workspace = true
+hex.workspace = true
+postcard.workspace = true
+rednet-core = { path = "../rednet-core" }
+rednet-net = { path = "../rednet-net" }
+rednet-node = { path = "../rednet-node" }
+rednet-registry = { path = "../rednet-registry" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

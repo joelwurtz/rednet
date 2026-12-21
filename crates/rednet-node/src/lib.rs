@@ -13,6 +13,7 @@
 //!   the elected leader of an object;
 //! - **client**: uploads its user's objects and reads them back.
 
+pub mod codec;
 pub mod message;
 pub mod store;
 
@@ -198,6 +199,10 @@ struct PeerState {
     /// Pings sent and answered, per bucket of `uptime_window / 30`.
     probes: BTreeMap<Time, (u32, u32)>,
     usage: BTreeMap<QuotaId, u64>,
+    /// Whether the peer ever answered a probe.
+    answered: bool,
+    /// Last probe sent to a peer that never answered.
+    last_probe: Time,
 }
 
 impl PeerState {
@@ -364,6 +369,11 @@ impl<S: Store> Node<S> {
         self.id
     }
 
+    /// Configuration (registry settings may change it at runtime).
+    pub fn config_mut(&mut self) -> &mut NodeConfig {
+        &mut self.config
+    }
+
     /// The fragment store.
     #[must_use]
     pub fn store(&self) -> &S {
@@ -387,10 +397,45 @@ impl<S: Store> Node<S> {
         &self.catalog
     }
 
+    /// Persistent state, to restore after a restart.
+    #[must_use]
+    pub fn snapshot(&self) -> codec::Snapshot {
+        codec::Snapshot {
+            hosted: self.objects.values().cloned().collect(),
+            staged: self.staged.values().cloned().collect(),
+            catalog: self.catalog.values().cloned().collect(),
+        }
+    }
+
+    /// Restores state saved by [`Self::snapshot`].
+    pub fn restore(&mut self, snapshot: codec::Snapshot) {
+        for located in snapshot.hosted {
+            self.objects.insert(located.placement.object, located);
+        }
+        for (located, at) in snapshot.staged {
+            self.staged.insert(
+                (located.placement.object, located.placement.epoch),
+                (located, at),
+            );
+        }
+        for located in snapshot.catalog {
+            self.catalog.insert(located.placement.object, located);
+        }
+    }
+
     /// Replaces the set of registry members.
     pub fn set_members(&mut self, members: Vec<Member>) {
         let now = self.now;
+        let new: Vec<NodeId> = members
+            .iter()
+            .map(|m| m.node)
+            .filter(|n| *n != self.id && !self.members.contains_key(n))
+            .collect();
         self.members = members.into_iter().map(|m| (m.node, m)).collect();
+        // Learn newcomers' free space right away instead of at the next heartbeat.
+        for node in new {
+            self.send(node, Message::Ping);
+        }
         for node in self.members.keys() {
             self.peers.entry(*node).or_insert(PeerState {
                 last_seen: now,
@@ -515,6 +560,20 @@ impl<S: Store> Node<S> {
                 }
                 self.send(node, Message::Ping);
             }
+        }
+        // Peers that never answered (address not known yet when the first
+        // probe left) are probed more often until they do.
+        let silent: Vec<NodeId> = self
+            .peers
+            .iter()
+            .filter(|(n, p)| **n != self.id && !p.answered && self.now - p.last_probe >= 5 * SECOND)
+            .map(|(n, _)| *n)
+            .collect();
+        for node in silent {
+            if let Some(peer) = self.peers.get_mut(&node) {
+                peer.last_probe = self.now;
+            }
+            self.send(node, Message::Ping);
         }
         self.expire();
         if self.now - self.last_audit >= self.config.audit_every {
@@ -722,6 +781,7 @@ impl<S: Store> Node<S> {
                 if let Some(peer) = self.peers.get_mut(&from) {
                     peer.free_bytes = free_bytes;
                     peer.usage = usage.into_iter().collect();
+                    peer.answered = true;
                     let probe = peer.probes.entry(bucket).or_default();
                     probe.1 = (probe.1 + 1).min(probe.0);
                 }
