@@ -38,7 +38,8 @@ unsafe_code = "deny"
 [lints.clippy]
 unwrap_used = "warn"
 
+# Thin LTO keeps local and Docker builds fast; the release workflow
+# switches to fat LTO for the published binaries (smaller).
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin"
 strip = true

@@ -6,6 +6,11 @@ on:
   # Manual runs build the installers as artifacts, without a release.
   workflow_dispatch:
 
+# Published binaries use fat LTO (smaller); everyday builds use thin LTO.
+env:
+  CARGO_PROFILE_RELEASE_LTO: fat
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+
 jobs:
   bundles:
     strategy:
