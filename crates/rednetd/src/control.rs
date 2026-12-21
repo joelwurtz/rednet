@@ -75,3 +75,21 @@ pub async fn serve(daemon: Daemon, _socket: &Path) -> anyhow::Result<()> {
         tokio::spawn(serve_connection(daemon.clone(), connected));
     }
 }
+
+/// Serves requests on the service pipe, open to SYSTEM, administrators and
+/// the service's owner only.
+///
+/// # Errors
+///
+/// Fails if the pipe cannot be created.
+#[cfg(windows)]
+pub async fn serve_service(daemon: Daemon, owner_sid: &str) -> anyhow::Result<()> {
+    let security = rednet_winsvc::pipe_security(owner_sid)?;
+    let mut server = rednet_winsvc::create_pipe(true, security)?;
+    loop {
+        server.connect().await?;
+        let connected = server;
+        server = rednet_winsvc::create_pipe(false, security)?;
+        tokio::spawn(serve_connection(daemon.clone(), connected));
+    }
+}

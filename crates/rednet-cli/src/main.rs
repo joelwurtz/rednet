@@ -398,7 +398,8 @@ fn request(command: Command) -> anyhow::Result<Value> {
 }
 
 fn expand(dir: &str) -> PathBuf {
-    match (dir.strip_prefix("~/"), std::env::var_os("HOME")) {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    match (dir.strip_prefix("~/"), home) {
         (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
         _ => PathBuf::from(dir),
     }
@@ -420,18 +421,46 @@ fn connect(socket: &std::path::Path) -> anyhow::Result<Box<dyn Channel>> {
 
 #[cfg(windows)]
 fn connect(_socket: &std::path::Path) -> anyhow::Result<Box<dyn Channel>> {
+    // The service's pipe first, then a daemon run in this session.
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "default".to_owned());
-    let pipe = format!(r"\\.\pipe\rednetd-{user}");
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&pipe)
-        .with_context(|| format!("cannot reach rednetd at {pipe} (is it running?)"))?;
-    Ok(Box::new(file))
+    let pipes = [
+        r"\\.\pipe\rednetd".to_owned(),
+        format!(r"\\.\pipe\rednetd-{user}"),
+    ];
+    for pipe in &pipes {
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pipe)
+        {
+            return Ok(Box::new(file));
+        }
+    }
+    anyhow::bail!("cannot reach rednetd (is the service running?)")
+}
+
+/// On Windows the virtual disk runs in the user's session (this process),
+/// talking to the daemon or service through its pipe, until Ctrl+C.
+#[cfg(windows)]
+fn mount_in_session(dir: &std::path::Path, mountpoint: &std::path::Path) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let client = std::sync::Arc::new(rednet_client::Client::new(dir));
+    let mount = rednet_cloudfiles::mount(client, runtime.handle().clone(), mountpoint)?;
+    eprintln!(
+        "rednet is available in {} (Ctrl+C to stop)",
+        mountpoint.display()
+    );
+    runtime.block_on(tokio::signal::ctrl_c())?;
+    drop(mount);
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    #[cfg(windows)]
+    if let Command::Mount { mountpoint } = &cli.command {
+        return mount_in_session(&expand(&cli.dir), &std::path::absolute(mountpoint)?);
+    }
     let socket = expand(&cli.dir).join("rednetd.sock");
     let message = request(cli.command)?;
     let mut stream = connect(&socket)?;

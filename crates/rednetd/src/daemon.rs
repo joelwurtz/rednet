@@ -215,6 +215,22 @@ pub enum Request {
         /// Local file to write.
         dest: String,
     },
+    /// Reads part of a file (data in base64): used by virtual disks.
+    ReadAt {
+        /// Path in the tree.
+        path: String,
+        /// Offset.
+        offset: u64,
+        /// Length.
+        len: u64,
+    },
+    /// Writes a new version of a file from base64 data.
+    WriteBytes {
+        /// Path in the tree.
+        path: String,
+        /// Content (base64).
+        data: String,
+    },
     /// Removes a file or an empty directory (restorable during retention).
     Rm {
         /// Path.
@@ -1575,6 +1591,8 @@ impl Actor {
         match request {
             request @ (Request::Ls { .. }
             | Request::Stat { .. }
+            | Request::ReadAt { .. }
+            | Request::WriteBytes { .. }
             | Request::Mkdir { .. }
             | Request::Write { .. }
             | Request::Read { .. }
@@ -1908,6 +1926,8 @@ impl Actor {
             }
             Request::Ls { .. }
             | Request::Stat { .. }
+            | Request::ReadAt { .. }
+            | Request::WriteBytes { .. }
             | Request::Mkdir { .. }
             | Request::Write { .. }
             | Request::Read { .. }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use rednet_fs::{Backend, Fs};
+use rednet_fs::Tree;
 use tokio::runtime::Handle;
 use windows::Win32::Foundation::{
     CloseHandle, HANDLE, NTSTATUS, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
@@ -49,8 +49,8 @@ fn unix_ms_to_filetime(ms: u64) -> i64 {
 }
 
 /// State shared with the Cloud Files callbacks.
-struct Context<B: Backend + 'static> {
-    fs: Arc<Fs<B>>,
+struct Context<T: Tree + 'static> {
+    fs: Arc<T>,
     runtime: Handle,
     root: PathBuf,
 }
@@ -74,7 +74,7 @@ impl Drop for CloudMount {
     }
 }
 
-fn relative_path_of<B: Backend>(ctx: &Context<B>, info: &CF_CALLBACK_INFO) -> Option<String> {
+fn relative_path_of<T: Tree>(ctx: &Context<T>, info: &CF_CALLBACK_INFO) -> Option<String> {
     // The file identity we attach to every placeholder is its tree path.
     if info.FileIdentity.is_null() || info.FileIdentityLength == 0 {
         return None;
@@ -120,7 +120,7 @@ fn transfer(info: &CF_CALLBACK_INFO, offset: i64, data: &[u8], status: NTSTATUS)
 }
 
 /// A program reads a placeholder: fetch the requested range from rednet.
-unsafe extern "system" fn on_fetch_data<B: Backend + 'static>(
+unsafe extern "system" fn on_fetch_data<T: Tree + 'static>(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
@@ -131,7 +131,7 @@ unsafe extern "system" fn on_fetch_data<B: Backend + 'static>(
             &*info,
             &*params,
             &*info.as_ref().map_or(core::ptr::null(), |i| {
-                i.CallbackContext.cast::<Context<B>>()
+                i.CallbackContext.cast::<Context<T>>()
             }),
         )
     };
@@ -170,12 +170,12 @@ unsafe extern "system" fn on_fetch_data<B: Backend + 'static>(
 }
 
 /// A placeholder is being deleted locally: delete it in rednet too.
-unsafe extern "system" fn on_delete<B: Backend + 'static>(
+unsafe extern "system" fn on_delete<T: Tree + 'static>(
     info: *const CF_CALLBACK_INFO,
     _params: *const CF_CALLBACK_PARAMETERS,
 ) {
     // SAFETY: as in `on_fetch_data`.
-    let (info, ctx) = unsafe { (&*info, &*(*info).CallbackContext.cast::<Context<B>>()) };
+    let (info, ctx) = unsafe { (&*info, &*(*info).CallbackContext.cast::<Context<T>>()) };
     let status = match relative_path_of(ctx, info) {
         Some(path) => match ctx.runtime.block_on(ctx.fs.remove(&path)) {
             Ok(()) | Err(rednet_fs::FsError::NotFound) => STATUS_SUCCESS,
@@ -192,7 +192,7 @@ unsafe extern "system" fn on_delete<B: Backend + 'static>(
 }
 
 /// A placeholder is being renamed or moved locally: do the same in rednet.
-unsafe extern "system" fn on_rename<B: Backend + 'static>(
+unsafe extern "system" fn on_rename<T: Tree + 'static>(
     info: *const CF_CALLBACK_INFO,
     params: *const CF_CALLBACK_PARAMETERS,
 ) {
@@ -201,7 +201,7 @@ unsafe extern "system" fn on_rename<B: Backend + 'static>(
         (
             &*info,
             &*params,
-            &*(*info).CallbackContext.cast::<Context<B>>(),
+            &*(*info).CallbackContext.cast::<Context<T>>(),
         )
     };
     // SAFETY: registered for NOTIFY_RENAME, so the union holds `Rename`.
@@ -422,7 +422,7 @@ fn local_entries(root: &Path) -> Vec<Local> {
     out
 }
 
-async fn remote_entries<B: Backend>(fs: &Fs<B>) -> Vec<Remote> {
+async fn remote_entries<T: Tree>(fs: &T) -> Vec<Remote> {
     let mut out = Vec::new();
     let mut stack = vec![String::new()];
     while let Some(dir) = stack.pop() {
@@ -453,8 +453,8 @@ async fn remote_entries<B: Backend>(fs: &Fs<B>) -> Vec<Remote> {
     out
 }
 
-fn reconcile<B: Backend>(ctx: &Context<B>) {
-    let remote = ctx.runtime.block_on(remote_entries(&ctx.fs));
+fn reconcile<T: Tree>(ctx: &Context<T>) {
+    let remote = ctx.runtime.block_on(remote_entries(ctx.fs.as_ref()));
     let local = local_entries(&ctx.root);
     let placeholders: std::collections::BTreeMap<String, bool> = local
         .iter()
@@ -472,7 +472,7 @@ fn reconcile<B: Backend>(ctx: &Context<B>) {
                 .map_err(|e| e.to_string())
                 .and_then(|data| {
                     ctx.runtime
-                        .block_on(ctx.fs.write(path, &data))
+                        .block_on(ctx.fs.write(path, data))
                         .map_err(|e| e.to_string())
                 })
                 .and_then(|()| {
@@ -511,20 +511,83 @@ fn reconcile<B: Backend>(ctx: &Context<B>) {
     }
 }
 
-/// Registers `root` as a rednet sync root and connects it: rednet files
-/// appear in Explorer and are downloaded when opened.
-///
-/// # Errors
-///
-/// Fails if the folder cannot be registered or connected.
-pub fn mount<B: Backend + 'static>(
-    fs: Arc<Fs<B>>,
-    runtime: Handle,
-    root: &Path,
-) -> windows::core::Result<CloudMount> {
-    std::fs::create_dir_all(root)
-        .map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e.to_string()))?;
-    let root_wide = wide(root.as_os_str());
+/// String SID of the user running this process.
+fn current_user_sid() -> windows::core::Result<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = HANDLE::default();
+    // SAFETY: the pseudo-handle of the current process is always valid.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)? };
+    let token = Closing(token);
+    let mut needed = 0u32;
+    // SAFETY: first call only queries the required size.
+    let _ = unsafe { GetTokenInformation(token.0, TokenUser, None, 0, &mut needed) };
+    let mut buffer = vec![0u8; needed as usize];
+    // SAFETY: `buffer` has the size Windows asked for.
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )?
+    };
+    // SAFETY: the buffer now holds a TOKEN_USER.
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let mut text = windows::core::PWSTR::null();
+    // SAFETY: the SID pointer is valid while `buffer` lives.
+    unsafe { ConvertSidToStringSidW(user.User.Sid, &mut text)? };
+    // SAFETY: Windows returned a NUL-terminated string we must free.
+    let sid = unsafe { text.to_string() }.unwrap_or_default();
+    // SAFETY: allocated by ConvertSidToStringSidW with LocalAlloc.
+    unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
+    Ok(sid)
+}
+
+/// Registers the sync root with the shell so that it shows in Explorer's
+/// navigation pane, like OneDrive. Falls back to a plain Cloud Files
+/// registration (folder works, no navigation pane entry) if refused.
+fn register(root: &Path, root_wide: &[u16]) -> windows::core::Result<()> {
+    use windows::Storage::Provider::{
+        StorageProviderHardlinkPolicy, StorageProviderHydrationPolicy,
+        StorageProviderHydrationPolicyModifier, StorageProviderInSyncPolicy,
+        StorageProviderPopulationPolicy, StorageProviderSyncRootInfo,
+        StorageProviderSyncRootManager,
+    };
+    use windows::Storage::StorageFolder;
+    use windows::core::HSTRING;
+
+    let shell = (|| -> windows::core::Result<()> {
+        let info = StorageProviderSyncRootInfo::new()?;
+        info.SetId(&HSTRING::from(format!(
+            "rednet!{}!default",
+            current_user_sid()?
+        )))?;
+        let folder =
+            StorageFolder::GetFolderFromPathAsync(&HSTRING::from(root.as_os_str()))?.join()?;
+        info.SetPath(&folder)?;
+        info.SetDisplayNameResource(&HSTRING::from("rednet"))?;
+        // Cloud-folder icon from the system image library.
+        info.SetIconResource(&HSTRING::from(r"%SystemRoot%\system32\imageres.dll,-1043"))?;
+        info.SetHydrationPolicy(StorageProviderHydrationPolicy::Progressive)?;
+        info.SetHydrationPolicyModifier(StorageProviderHydrationPolicyModifier::None)?;
+        info.SetPopulationPolicy(StorageProviderPopulationPolicy::AlwaysFull)?;
+        info.SetInSyncPolicy(StorageProviderInSyncPolicy::Default)?;
+        info.SetHardlinkPolicy(StorageProviderHardlinkPolicy::None)?;
+        info.SetVersion(&HSTRING::from(env!("CARGO_PKG_VERSION")))?;
+        info.SetShowSiblingsAsGroup(false)?;
+        info.SetAllowPinning(true)?;
+        StorageProviderSyncRootManager::Register(&info)
+    })();
+    if let Err(e) = &shell {
+        tracing::warn!(error = %e, "shell registration refused; registering without a navigation pane entry");
+    } else {
+        return Ok(());
+    }
     let name = wide(std::ffi::OsStr::new("rednet"));
     let version = wide(std::ffi::OsStr::new(env!("CARGO_PKG_VERSION")));
     let identity = b"rednet";
@@ -558,8 +621,40 @@ pub fn mount<B: Backend + 'static>(
             &registration,
             &policies,
             CF_REGISTER_FLAG_UPDATE,
-        )?
-    };
+        )
+    }
+}
+
+/// Removes the sync root registration (uninstall).
+///
+/// # Errors
+///
+/// Fails if it was not registered.
+pub fn unregister(root: &Path) -> windows::core::Result<()> {
+    if let Ok(sid) = current_user_sid() {
+        let id = windows::core::HSTRING::from(format!("rednet!{sid}!default"));
+        let _ = windows::Storage::Provider::StorageProviderSyncRootManager::Unregister(&id);
+    }
+    let root_wide = wide(root.as_os_str());
+    // SAFETY: NUL-terminated path alive across the call.
+    unsafe { CfUnregisterSyncRoot(PCWSTR(root_wide.as_ptr())) }
+}
+
+/// Registers `root` as a rednet sync root and connects it: rednet files
+/// appear in Explorer and are downloaded when opened.
+///
+/// # Errors
+///
+/// Fails if the folder cannot be registered or connected.
+pub fn mount<T: Tree + 'static>(
+    fs: Arc<T>,
+    runtime: Handle,
+    root: &Path,
+) -> windows::core::Result<CloudMount> {
+    std::fs::create_dir_all(root)
+        .map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e.to_string()))?;
+    let root_wide = wide(root.as_os_str());
+    register(root, &root_wide)?;
 
     let context = Box::leak(Box::new(Context {
         fs,
@@ -569,15 +664,15 @@ pub fn mount<B: Backend + 'static>(
     let callbacks = [
         CF_CALLBACK_REGISTRATION {
             Type: CF_CALLBACK_TYPE_FETCH_DATA,
-            Callback: Some(on_fetch_data::<B>),
+            Callback: Some(on_fetch_data::<T>),
         },
         CF_CALLBACK_REGISTRATION {
             Type: CF_CALLBACK_TYPE_NOTIFY_DELETE,
-            Callback: Some(on_delete::<B>),
+            Callback: Some(on_delete::<T>),
         },
         CF_CALLBACK_REGISTRATION {
             Type: CF_CALLBACK_TYPE_NOTIFY_RENAME,
-            Callback: Some(on_rename::<B>),
+            Callback: Some(on_rename::<T>),
         },
         CF_CALLBACK_REGISTRATION {
             Type: CF_CALLBACK_TYPE_NONE,
@@ -597,7 +692,7 @@ pub fn mount<B: Backend + 'static>(
     let stop = Arc::new(AtomicBool::new(false));
     let worker = {
         let stop = stop.clone();
-        let context: &'static Context<B> = context;
+        let context: &'static Context<T> = context;
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 reconcile(context);

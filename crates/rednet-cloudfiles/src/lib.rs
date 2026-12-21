@@ -11,4 +11,4 @@ pub mod plan;
 mod provider;
 
 #[cfg(windows)]
-pub use provider::{CloudMount, mount};
+pub use provider::{CloudMount, mount, unregister};

@@ -16,5 +16,10 @@ anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+rednet-client = { path = "../rednet-client" }
+rednet-cloudfiles = { path = "../rednet-cloudfiles" }
+tokio.workspace = true
+
 [lints]
 workspace = true
