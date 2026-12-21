@@ -263,17 +263,19 @@ function renderHome() {
     ${allGood ? `<div class="notice ok">Tout va bien : vos fichiers sont protégés.</div>` : ""}
     ${notices.map(([k, text, [label, to]]) => `<div class="notice ${k}"><span>${text}</span><button class="small" data-go="${to}">${label}</button></div>`).join("")}
     <div class="cards">
-      <div class="card stat"><span>Votre espace</span><strong>${size(q.used_bytes)} / ${size(q.quota_bytes)}</strong><div class="bar"><div style="width:${percent}%"></div></div><small class="muted">Il grandit avec l'espace que vous donnez.</small></div>
+      <div class="card stat"><span>Votre espace</span><strong>${size(q.used_bytes)} / ${size(q.quota_bytes)}</strong><div class="bar"><div id="quota-bar"></div></div><small class="muted">Il grandit avec l'espace que vous donnez.</small></div>
       <div class="card stat"><span>Sécurité</span><strong>${!r.redundancy ? "—" : r.redundancy.tolerated_losses ? `${r.redundancy.tolerated_losses} panne${r.redundancy.tolerated_losses > 1 ? "s" : ""}` : "Aucune panne"}</strong><small class="muted">${r.redundancy ? "d'ordinateur supportée sans rien perdre" : "aucun ordinateur de stockage"}</small></div>
       <div class="card stat"><span>Cet ordinateur garde</span><strong>${size(status.stored_bytes)}</strong><small class="muted">pour les autres membres (illisible pour vous)</small></div>
     </div>
     <h2>Accès rapide</h2>
-    <div class="buttons" style="justify-content:flex-start">
+    <div class="buttons start">
       <button class="primary" id="open-files">Ouvrir mes fichiers</button>
       <button data-go="files">Parcourir dans l'app</button>
       ${isAdmin() ? `<button data-go="members" data-invite>Inviter quelqu'un</button>` : ""}
       ${myNode() ? "" : `<button data-go="storage">Donner de l'espace</button>`}
     </div>`;
+  // Inline style attributes are blocked by the app's content security policy.
+  $("#quota-bar").style.width = `${percent}%`;
   $("#open-files").onclick = openFiles;
 }
 
@@ -516,7 +518,7 @@ function renderMembers() {
       <td class="actions">${admin && !p.mine ? `<button class="small" data-cancel="${p.op}">Annuler</button>` : ""}</td></tr>`).join("")}</tbody></table>` : ""}
     <h2>Donner de mon espace</h2>
     <p class="muted">Vous pouvez céder une partie de votre espace à un membre qui n'a pas d'ordinateur allumé en permanence.</p>
-    <div class="buttons" style="justify-content:flex-start"><button id="give">Donner de l'espace à un membre…</button></div>
+    <div class="buttons start"><button id="give">Donner de l'espace à un membre…</button></div>
     ${given.length ? `<table><tbody>${given.map((d) => `<tr><td>${size(d.bytes)} donnés à ${esc(d.to_name)}</td><td class="actions"><button class="small" data-take="${d.op}">Reprendre</button></td></tr>`).join("")}</tbody></table>` : ""}
     ${received.length ? `<p>Vous avez reçu : ${received.map((d) => `${size(d.bytes)} de ${esc(d.from_name)}`).join(", ")}.</p>` : ""}
     <div class="card danger-zone"><h3>Quitter le réseau</h3><p class="muted">Vos données restent disponibles pendant ${r.params.notice_days} jours, le temps de les récupérer, puis elles sont supprimées.</p>
@@ -616,7 +618,7 @@ function renderStorage() {
       ${disks.map((d) => `<tr><td>${d.main ? "Dossier de rednet" : esc(d.path)}</td><td>${size(d.capacity_bytes)}</td><td>${size(d.used_bytes)}</td>
         <td class="actions">${d.main ? `<button class="small" id="resize-main">Modifier</button>` : `<button class="small danger" data-remove-disk="${esc(d.path)}">Retirer</button>`}</td></tr>`).join("")}
       </tbody></table>
-      <div class="buttons" style="justify-content:flex-start"><button id="add-disk">Ajouter un disque…</button><button id="retire" class="danger">Ne plus stocker sur cet ordinateur…</button></div>
+      <div class="buttons start"><button id="add-disk">Ajouter un disque…</button><button id="retire" class="danger">Ne plus stocker sur cet ordinateur…</button></div>
       <p class="muted small">Un autre ordinateur, où qu'il soit, peut aussi grossir votre espace : ajoutez-le à votre compte (Appareils et sécurité), puis donnez de l'espace depuis celui-ci.</p>
       <h2>Absences</h2>
       <p class="muted">Vous partez en vacances avec cet ordinateur éteint ? Prévenez le réseau : il ne réparera rien et ne vous pénalisera pas. Jusqu'à 14 jours, c'est automatique ; au-delà, un administrateur doit accepter (60 jours au plus). ${r.tolerated_absences ? `Le réseau accepte actuellement ${r.tolerated_absences} absence${r.tolerated_absences > 1 ? "s" : ""} à la fois.` : "Le réseau n'a pas encore assez d'ordinateurs de stockage pour accepter une absence."}</p>
@@ -810,8 +812,8 @@ async function renderSettings() {
           <p class="muted">S'ils n'y sont pas : Réglages Système › Général › Ouverture et extensions › Fournisseurs de fichiers, puis activez « rednet ».</p>
           <button id="mac-settings">Ouvrir les Réglages Système</button></div>`
       : `<div class="card">${drive.mounted
-          ? `<p>Vos fichiers sont dans <strong>${esc(drive.mounted)}</strong>.</p><div class="buttons" style="justify-content:flex-start"><button id="open-drive">Ouvrir</button><button id="unmount">Désactiver</button></div>`
-          : `<form id="mount"><label>Dossier où voir vos fichiers<input name="path" value="${esc(drive.default)}"></label><div class="buttons" style="justify-content:flex-start"><button class="primary">Activer le disque</button></div></form>`}</div>`}
+          ? `<p>Vos fichiers sont dans <strong>${esc(drive.mounted)}</strong>.</p><div class="buttons start"><button id="open-drive">Ouvrir</button><button id="unmount">Désactiver</button></div>`
+          : `<form id="mount"><label>Dossier où voir vos fichiers<input name="path" value="${esc(drive.default)}"></label><div class="buttons start"><button class="primary">Activer le disque</button></div></form>`}</div>`}
     <label class="check"><input type="checkbox" id="autostart" ${autostart ? "checked" : ""}> Lancer rednet à l'ouverture de session</label>
     <h2>Mes réglages</h2>
     <form id="mine" class="card">
@@ -1061,7 +1063,7 @@ function wWords(body) {
   body.innerHTML = `<h1>Votre phrase de récupération</h1>
     <p>Ces 24 mots sont <strong>la clé de votre compte</strong>. Enregistrez-les maintenant dans votre gestionnaire de mots de passe (Bitwarden…) ou écrivez-les sur papier. Sans eux, vous ne pourrez pas récupérer vos fichiers si vous perdez cet ordinateur.</p>
     ${wordsHtml(wizard.result.mnemonic)}
-    <div class="buttons" style="justify-content:flex-start">${copyButton(wizard.result.mnemonic)}</div>
+    <div class="buttons start">${copyButton(wizard.result.mnemonic)}</div>
     ${wizard.result.verification_code ? `<div class="notice info"><span>Code de vérification à donner à la personne qui vous a invité (par téléphone par exemple) :</span></div><div class="big-code">${esc(wizard.result.verification_code)}</div>` : ""}
     <h3>Vérification</h3>
     <p class="muted">Pour être sûr que vous l'avez bien notée :</p>

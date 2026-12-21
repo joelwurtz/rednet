@@ -85,6 +85,8 @@ button.link { border: 0; background: none; color: var(--accent); padding: 0; }
 button.small { padding: 4px 10px; font-size: 13px; }
 button:disabled { opacity: .5; cursor: default; }
 .buttons { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.buttons.start { justify-content: flex-start; }
+.bar > div { width: 0; }
 .big-choices { display: grid; gap: 12px; margin: 16px 0; }
 .big-choice { text-align: left; padding: 16px 18px; border-radius: var(--radius); display: flex; flex-direction: column; gap: 4px; }
 .big-choice strong { font-size: 15px; }
