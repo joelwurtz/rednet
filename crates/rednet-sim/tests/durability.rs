@@ -449,3 +449,18 @@ fn an_absence_does_not_lower_measured_uptime() {
         sim.uptime(nodes[0], away)
     );
 }
+
+#[test]
+fn a_slow_link_delays_an_upload_but_does_not_fail_it() {
+    // Two nodes: there is no other place for the fragments. The link to the
+    // second one crawls (a rate-limited relay): transfers take more than
+    // twice the request timeout, but the node still answers probes.
+    let (mut sim, nodes) = registry(40, 2);
+    sim.set_slow(nodes[1], 8_000);
+
+    let object = sim
+        .try_put_within(nodes[0], &photo(40), 300_000)
+        .unwrap_or_else(|e| panic!("seed {}: upload failed on a slow link: {e:?}", sim.seed()));
+
+    assert!(sim.fully_healthy(object), "seed {}", sim.seed());
+}

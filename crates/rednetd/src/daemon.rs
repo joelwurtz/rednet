@@ -1066,6 +1066,9 @@ impl Actor {
             self.last_sync = now;
             self.refresh();
             let heads = self.log.advertise();
+            // Our own address changes with the home relay.
+            let me = self.node.id();
+            self.peers.insert(me, self.transport.address());
             let peers: Vec<String> = self.peers.values().cloned().collect();
             for device in self.member_devices() {
                 self.send_sync(device, &heads);

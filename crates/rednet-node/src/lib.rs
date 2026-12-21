@@ -255,7 +255,15 @@ struct Upload {
     pending: BTreeSet<u16>,
     started: Time,
     attempts: u32,
+    /// When the upload began.
+    first: Time,
+    /// How long to wait for acknowledgements before acting: doubles while
+    /// the holders answer probes (a slow link, not a lost node).
+    wait: Time,
 }
+
+/// Longest wait for a slow holder between two resends.
+const MAX_UPLOAD_WAIT: Time = 10 * 60 * 1000;
 
 #[derive(Debug)]
 enum RepairKind {
@@ -768,6 +776,8 @@ impl<S: Store> Node<S> {
             pending,
             started: self.now,
             attempts: 1,
+            first: self.now,
+            wait: self.config.request_timeout,
         };
         self.send_upload(&upload, None);
         self.uploads.insert(object, upload);
@@ -1595,6 +1605,24 @@ impl<S: Store> Node<S> {
         let Some(mut upload) = self.uploads.remove(&object) else {
             return;
         };
+        // Holders that still answer probes are slow, not gone (e.g. a
+        // throttled relay): wait longer and resend, rather than give up or
+        // move the fragments, as long as staged fragments are kept.
+        let slow = upload.pending.iter().all(|i| {
+            upload
+                .located
+                .placement
+                .holders
+                .get(usize::from(*i))
+                .is_some_and(|h| self.is_alive(*h))
+        });
+        if slow && self.now - upload.first < self.config.stage_ttl / 2 {
+            upload.wait = (upload.wait * 2).min(MAX_UPLOAD_WAIT);
+            upload.started = self.now;
+            self.send_upload(&upload, None);
+            self.uploads.insert(object, upload);
+            return;
+        }
         if upload.attempts >= 3 {
             self.emit(Event::PutFailed { object });
             return;
@@ -1676,7 +1704,7 @@ impl<S: Store> Node<S> {
         let late: Vec<Digest> = self
             .uploads
             .iter()
-            .filter(|(_, u)| now - u.started >= timeout)
+            .filter(|(_, u)| now - u.started >= u.wait)
             .map(|(o, _)| *o)
             .collect();
         for object in late {

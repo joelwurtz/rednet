@@ -142,6 +142,8 @@ pub struct Sim {
     plaintexts: BTreeMap<Digest, Vec<u8>>,
     key: ObjectKey,
     next_node: u32,
+    /// Extra delay of fragment transfers to each slow node.
+    slow: BTreeMap<NodeId, Time>,
 }
 
 impl Sim {
@@ -160,6 +162,7 @@ impl Sim {
             plaintexts: BTreeMap::new(),
             key: ObjectKey::from_bytes([0x42; 32]),
             next_node: 0,
+            slow: BTreeMap::new(),
         }
     }
 
@@ -368,6 +371,20 @@ impl Sim {
     ///
     /// Returns why the upload did not complete.
     pub fn try_put(&mut self, client: NodeId, plaintext: &[u8]) -> Result<Digest, PutError> {
+        self.try_put_within(client, plaintext, 30_000)
+    }
+
+    /// Like [`Self::try_put`], waiting up to `timeout` of simulated time.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the upload did not complete.
+    pub fn try_put_within(
+        &mut self,
+        client: NodeId,
+        plaintext: &[u8],
+        timeout: Time,
+    ) -> Result<Digest, PutError> {
         let scheme = self.node(client).plan().expect("plan").scheme();
         let (manifest, fragments) =
             object::encode(REGISTRY, plaintext, &self.key, scheme).expect("encode");
@@ -376,7 +393,7 @@ impl Sim {
         let start = self.events.len();
         self.with_node(client, |n| n.put(manifest, fragments))
             .expect("put");
-        let deadline = self.now + 30_000;
+        let deadline = self.now + timeout;
         while self.now < deadline {
             self.step();
             for (node, event) in &self.events[start..] {
@@ -448,6 +465,11 @@ impl Sim {
             n.member.reliable = reliable;
         }
         self.broadcast_members();
+    }
+
+    /// Makes fragment transfers to `node` take `extra` more time.
+    pub fn set_slow(&mut self, node: NodeId, extra: Time) {
+        self.slow.insert(node, extra);
     }
 
     /// Announces that `node` is away until `until` (holidays).
@@ -561,7 +583,14 @@ impl Sim {
         for output in outputs {
             match output {
                 Output::Send { to, message } => {
-                    let latency = 5 + self.below(60);
+                    let mut latency = 5 + self.below(60);
+                    // A throttled link (e.g. a rate-limited relay): bulky
+                    // transfers crawl, small messages still pass.
+                    if matches!(*message, rednet_node::Message::Store { .. })
+                        && let Some(extra) = self.slow.get(&to)
+                    {
+                        latency += extra;
+                    }
                     self.seq += 1;
                     self.queue.push(Reverse(InFlight {
                         at: self.now + latency,

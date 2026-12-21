@@ -86,6 +86,41 @@ pub fn relay_config(entry: &str) -> Result<RelayConfig, NetError> {
     })
 }
 
+/// Text form of a node's address, shared in invitations and between
+/// nodes: `<key>@<ip:port>,…,<home relay URL>`. Relay URLs never carry the
+/// registry's relay token. Knowing a peer's relay, nodes find each other
+/// without a public directory.
+#[must_use]
+pub fn format_address(addr: &EndpointAddr) -> String {
+    let parts: Vec<String> = addr
+        .ip_addrs()
+        .map(ToString::to_string)
+        .chain(addr.relay_urls().map(ToString::to_string))
+        .collect();
+    format!("{}@{}", addr.id, parts.join(","))
+}
+
+/// Reads an address written by [`format_address`].
+///
+/// # Errors
+///
+/// Fails on a malformed key, socket address or relay URL.
+pub fn parse_address(address: &str) -> Result<EndpointAddr, NetError> {
+    let bad = || NetError::Address(address.to_owned());
+    let (id, parts) = address.split_once('@').unwrap_or((address, ""));
+    let key: PublicKey = id.parse().map_err(|_| bad())?;
+    let mut addr = EndpointAddr::new(key);
+    for part in parts.split(',').filter(|s| !s.is_empty()) {
+        if part.starts_with("http://") || part.starts_with("https://") {
+            let relay: RelayUrl = part.parse().map_err(|_| bad())?;
+            addr = addr.with_relay_url(relay);
+        } else {
+            addr = addr.with_ip_addr(part.parse::<SocketAddr>().map_err(|_| bad())?);
+        }
+    }
+    Ok(addr)
+}
+
 /// The relays a node uses for `entries` (the registry's list): the public
 /// relays when the registry names none.
 fn relay_configs(entries: &[String]) -> Result<Vec<Arc<RelayConfig>>, NetError> {
@@ -294,9 +329,7 @@ impl Transport {
     /// (invitation links).
     #[must_use]
     pub fn address(&self) -> String {
-        let addr = self.endpoint.addr();
-        let ips: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
-        format!("{}@{}", addr.id, ips.join(","))
+        format_address(&self.endpoint.addr())
     }
 
     /// Waits until the endpoint is reachable through a relay (at most ten
@@ -316,19 +349,10 @@ impl Transport {
     ///
     /// Fails on malformed addresses.
     pub fn add_address(&self, address: &str) -> Result<NodeId, NetError> {
-        let (id, ips) = address.split_once('@').unwrap_or((address, ""));
-        let key: PublicKey = id
-            .parse()
-            .map_err(|_| NetError::Address(address.to_owned()))?;
-        let mut addr = EndpointAddr::new(key);
-        for ip in ips.split(',').filter(|s| !s.is_empty()) {
-            let socket: SocketAddr = ip
-                .parse()
-                .map_err(|_| NetError::Address(address.to_owned()))?;
-            addr = addr.with_ip_addr(socket);
-        }
+        let addr = parse_address(address)?;
+        let node = node_of(addr.id);
         self.lookup.add_endpoint_info(addr);
-        Ok(node_of(key))
+        Ok(node)
     }
 
     async fn connection(&self, to: NodeId) -> Result<Connection, NetError> {
@@ -391,6 +415,16 @@ impl Transport {
         }
         if let Ok(mut urls) = self.relay_urls.lock() {
             *urls = configs.iter().map(|c| c.url.clone()).collect();
+        }
+        // Open connections keep the paths they found through the old
+        // relays: reconnect through the new ones.
+        let open: Vec<Connection> = self
+            .connections
+            .lock()
+            .map(|mut c| std::mem::take(&mut *c).into_values().collect())
+            .unwrap_or_default();
+        for connection in open {
+            connection.close(0u32.into(), b"relays changed");
         }
         Ok(())
     }
@@ -645,6 +679,22 @@ mod tests {
         assert!(later.as_millis() <= 1000, "{later:?}");
         bucket.rate = None;
         assert!(bucket.take(1_000_000).is_zero());
+    }
+
+    #[test]
+    fn addresses_carry_the_home_relay_without_its_token() {
+        let key = SecretKey::from_bytes(&[9; 32]).public();
+        let relay: RelayUrl = "https://relay.example.org/".parse().expect("relay");
+        let addr = EndpointAddr::new(key)
+            .with_ip_addr("1.2.3.4:4433".parse().expect("ip"))
+            .with_relay_url(relay.clone());
+
+        let text = format_address(&addr);
+        assert!(text.contains("https://relay.example.org/"), "{text}");
+        let back = parse_address(&text).expect("parse");
+        assert_eq!(back.relay_urls().collect::<Vec<_>>(), vec![&relay]);
+        assert_eq!(back.ip_addrs().count(), 1);
+        assert!(parse_address(&format!("{key}@https://bad url")).is_err());
     }
 
     #[test]
