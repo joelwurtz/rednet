@@ -1,0 +1,15 @@
+[package]
+name = "rednet-sim"
+description = "Deterministic simulation of a rednet registry: failures, corruption and cheaters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rednet-core = { path = "../rednet-core" }
+rednet-node = { path = "../rednet-node" }
+
+[lints]
+workspace = true

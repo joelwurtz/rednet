@@ -11,7 +11,8 @@ rednet est un système de fichiers distribué, chiffré de bout en bout, partag�
 ## État actuel
 
 - **Jalon 1 — cœur de stockage sans réseau : fait** (`rednet-core`) : politique de redondance, chiffrement et erasure coding des objets, formats versionnés des manifestes et fragments, découpage par contenu à clé.
-- Prochain jalon : **jalon 2 — simulation** (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation valide l'invariant de durabilité.
+- **Jalon 2 — simulation : fait** (`rednet-node`, `rednet-sim`) : nœud sans-IO, écriture en deux phases, audits, réparation et réencodage par responsable élu, scénarios de pannes validant l'invariant.
+- Prochain jalon : **jalon 3 — registre** (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation valide l'invariant de durabilité.
 
 ## Organisation prévue du workspace
 
@@ -20,6 +21,7 @@ Workspace Cargo, un crate par responsabilité (à créer au fil des jalons) :
 | Crate | Rôle | Jalon |
 |---|---|---|
 | `rednet-core` | Formats versionnés, crypto, découpage par contenu, erasure coding, manifestes | 1 |
+| `rednet-node` | Nœud sans-IO : stockage, placement, preuves de stockage, réparation, client | 2 |
 | `rednet-sim` | Simulation déterministe multi-nœuds, scénarios de pannes | 2 |
 | `rednet-registry` | Identités, DAG d'opérations signées, rôles, quotas, délégations | 3 |
 | `rednet-net` | Transport iroh, protocoles entre nœuds | 4 |

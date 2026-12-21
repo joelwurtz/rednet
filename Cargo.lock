@@ -467,6 +467,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rednet-node"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rednet-core",
+ "thiserror",
+]
+
+[[package]]
+name = "rednet-sim"
+version = "0.1.0"
+dependencies = [
+ "rednet-core",
+ "rednet-node",
+]
+
+[[package]]
 name = "reed-solomon-simd"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

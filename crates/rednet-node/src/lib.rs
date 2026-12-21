@@ -1,0 +1,1401 @@
+//! Sans-IO rednet node (`docs/design.md` §5 and §6).
+//!
+//! A [`Node`] is a pure state machine: it receives messages and clock ticks,
+//! and produces messages to send and events for its user. It never touches
+//! the network, the clock or the disk directly (storage goes through the
+//! [`Store`] trait), so the very same logic runs in the deterministic
+//! simulator and in the real daemon.
+//!
+//! A node plays every role at once:
+//! - **host**: stages, commits and serves fragments, answers challenges;
+//! - **auditor**: challenges the other holders of the objects it hosts;
+//! - **repairer**: rebuilds lost fragments or re-encodes objects when it is
+//!   the elected leader of an object;
+//! - **client**: uploads its user's objects and reads them back.
+
+pub mod message;
+pub mod store;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rednet_core::object::{Digest, Fragment, Manifest, RegistryId, rebuild, reencode};
+use rednet_core::placement::{self, Candidate, FailureDomain, NodeId, Request};
+use rednet_core::proof;
+use rednet_core::redundancy::{RedundancyPlan, RedundancyPolicy, Scheme};
+
+pub use message::{Located, Message, PlacementRecord, Refusal};
+pub use store::{MemStore, SlotKey, Store, StoreError};
+
+/// Milliseconds since an arbitrary origin.
+pub type Time = u64;
+
+const SECOND: Time = 1000;
+const MINUTE: Time = 60 * SECOND;
+const HOUR: Time = 60 * MINUTE;
+const DAY: Time = 24 * HOUR;
+
+/// Tunables of a node. Defaults follow `docs/design.md`.
+#[derive(Debug, Clone)]
+pub struct NodeConfig {
+    /// Registry the node belongs to.
+    pub registry: RegistryId,
+    /// Registry redundancy policy.
+    pub policy: RedundancyPolicy,
+    /// Space reserved for other members' fragments.
+    pub capacity_bytes: u64,
+    /// Interval between liveness probes.
+    pub heartbeat_every: Time,
+    /// A node unseen for this long is absent (not repaired yet).
+    pub absent_after: Time,
+    /// A node unseen for this long is dead: its fragments are rebuilt.
+    pub dead_after: Time,
+    /// Interval between proof-of-storage challenges.
+    pub audit_every: Time,
+    /// Interval between repair scans.
+    pub scan_every: Time,
+    /// Time to wait for an answer.
+    pub request_timeout: Time,
+    /// Staged fragments never committed are dropped after this long.
+    pub stage_ttl: Time,
+    /// Objects repaired in parallel by this node.
+    pub max_concurrent_repairs: usize,
+    /// Consecutive failed challenges after which a node is distrusted.
+    pub suspect_after_failures: u32,
+}
+
+impl NodeConfig {
+    /// Default configuration for a node of `registry`.
+    #[must_use]
+    pub fn new(registry: RegistryId) -> Self {
+        Self {
+            registry,
+            policy: RedundancyPolicy::default(),
+            capacity_bytes: 0,
+            heartbeat_every: MINUTE,
+            absent_after: HOUR,
+            dead_after: 7 * DAY,
+            audit_every: HOUR,
+            scan_every: 10 * MINUTE,
+            request_timeout: MINUTE,
+            stage_ttl: HOUR,
+            max_concurrent_repairs: 4,
+            suspect_after_failures: 3,
+        }
+    }
+}
+
+/// A registry member as seen by the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// The member's node.
+    pub node: NodeId,
+    /// Its failure domain.
+    pub domain: FailureDomain,
+    /// Whether it is a reliable (storage) node, as opposed to a client.
+    pub reliable: bool,
+}
+
+/// Something the node's user should know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Every fragment of an uploaded object is stored: it is durable.
+    Durable {
+        /// Object.
+        object: Digest,
+    },
+    /// An upload could not complete.
+    PutFailed {
+        /// Object.
+        object: Digest,
+    },
+    /// Enough fragments of a requested object arrived.
+    Fetched {
+        /// Manifest to decode with.
+        manifest: Manifest,
+        /// Intact fragments (at least `k`).
+        fragments: Vec<Fragment>,
+    },
+    /// A requested object could not be read.
+    FetchFailed {
+        /// Object.
+        object: Digest,
+    },
+    /// This node rebuilt lost fragments of an object.
+    Repaired {
+        /// Object.
+        object: Digest,
+        /// New placement epoch.
+        epoch: u64,
+    },
+    /// This node re-encoded an object with a new scheme.
+    Reencoded {
+        /// Object.
+        object: Digest,
+        /// New scheme.
+        scheme: Scheme,
+    },
+    /// A holder failed a proof-of-storage challenge.
+    AuditFailed {
+        /// Holder.
+        peer: NodeId,
+        /// Object.
+        object: Digest,
+        /// Fragment index.
+        index: u16,
+    },
+}
+
+/// Output of the state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    /// Message to deliver to another node.
+    Send {
+        /// Recipient.
+        to: NodeId,
+        /// Message.
+        message: Message,
+    },
+    /// Event for the node's user.
+    Event(Event),
+}
+
+/// Why a client operation could not start.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClientError {
+    /// No redundancy plan can be computed (no reliable node).
+    #[error(transparent)]
+    Plan(#[from] rednet_core::redundancy::PlanError),
+    /// Fragments cannot be placed.
+    #[error(transparent)]
+    Placement(#[from] rednet_core::placement::PlacementError),
+    /// The fragments do not match the manifest.
+    #[error("fragments do not match the manifest")]
+    InvalidFragments,
+    /// The object is not in this node's catalog.
+    #[error("unknown object")]
+    UnknownObject,
+}
+
+#[derive(Debug, Clone)]
+struct PeerState {
+    last_seen: Time,
+    free_bytes: u64,
+    failures: u32,
+}
+
+#[derive(Debug)]
+struct Upload {
+    located: Located,
+    fragments: Vec<Fragment>,
+    pending: BTreeSet<u16>,
+    started: Time,
+    attempts: u32,
+}
+
+#[derive(Debug)]
+enum RepairKind {
+    Rebuild { lost: BTreeSet<u16> },
+    Reencode { scheme: Scheme },
+}
+
+#[derive(Debug)]
+enum RepairPhase {
+    Collecting {
+        collected: BTreeMap<u16, Fragment>,
+    },
+    Storing {
+        next: Box<Located>,
+        pending: BTreeSet<u16>,
+        previous: Vec<NodeId>,
+    },
+}
+
+#[derive(Debug)]
+struct Repair {
+    located: Located,
+    kind: RepairKind,
+    phase: RepairPhase,
+    started: Time,
+}
+
+#[derive(Debug)]
+struct Read {
+    located: Located,
+    got: BTreeMap<u16, Fragment>,
+    started: Time,
+    located_again: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Pending {
+    RepairFetch {
+        object: Digest,
+    },
+    ReadFetch {
+        object: Digest,
+    },
+    Audit {
+        holder: NodeId,
+        object: Digest,
+        index: u16,
+        chunk: u64,
+        digest: Digest,
+    },
+}
+
+/// Deterministic cryptographic RNG (BLAKE3 in keyed mode over a counter).
+#[derive(Debug)]
+struct Rng {
+    key: [u8; 32],
+    counter: u64,
+}
+
+impl Rng {
+    fn next_u64(&mut self) -> u64 {
+        self.counter += 1;
+        let out = blake3::keyed_hash(&self.key, &self.counter.to_le_bytes());
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&out.as_bytes()[..8]);
+        u64::from_le_bytes(bytes)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        if bound == 0 {
+            0
+        } else {
+            self.next_u64() % bound
+        }
+    }
+}
+
+/// A rednet node.
+#[derive(Debug)]
+pub struct Node<S: Store> {
+    id: NodeId,
+    config: NodeConfig,
+    store: S,
+    now: Time,
+    members: BTreeMap<NodeId, Member>,
+    peers: BTreeMap<NodeId, PeerState>,
+    objects: BTreeMap<Digest, Located>,
+    staged: BTreeMap<(Digest, u64), (Located, Time)>,
+    catalog: BTreeMap<Digest, Located>,
+    missing: BTreeSet<(Digest, u16)>,
+    uploads: BTreeMap<Digest, Upload>,
+    repairs: BTreeMap<Digest, Repair>,
+    reads: BTreeMap<Digest, Read>,
+    requests: BTreeMap<u64, (Pending, Time)>,
+    next_request: u64,
+    rng: Rng,
+    last_heartbeat: Time,
+    last_audit: Time,
+    last_scan: Time,
+    outbox: Vec<Output>,
+    loopback: Vec<Message>,
+}
+
+impl<S: Store> Node<S> {
+    /// Creates a node. `seed` feeds its random choices (challenges).
+    #[must_use]
+    pub fn new(id: NodeId, config: NodeConfig, store: S, seed: [u8; 32], now: Time) -> Self {
+        Self {
+            id,
+            config,
+            store,
+            now,
+            members: BTreeMap::new(),
+            peers: BTreeMap::new(),
+            objects: BTreeMap::new(),
+            staged: BTreeMap::new(),
+            catalog: BTreeMap::new(),
+            missing: BTreeSet::new(),
+            uploads: BTreeMap::new(),
+            repairs: BTreeMap::new(),
+            reads: BTreeMap::new(),
+            requests: BTreeMap::new(),
+            next_request: 0,
+            rng: Rng {
+                key: seed,
+                counter: 0,
+            },
+            last_heartbeat: now,
+            last_audit: now,
+            last_scan: now,
+            outbox: Vec::new(),
+            loopback: Vec::new(),
+        }
+    }
+
+    /// This node's identifier.
+    #[must_use]
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    /// The fragment store.
+    #[must_use]
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Mutable access to the fragment store.
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    /// Objects this node currently hosts fragments of.
+    #[must_use]
+    pub fn hosted(&self) -> &BTreeMap<Digest, Located> {
+        &self.objects
+    }
+
+    /// Objects uploaded by this node's user, with their latest known placement.
+    #[must_use]
+    pub fn catalog(&self) -> &BTreeMap<Digest, Located> {
+        &self.catalog
+    }
+
+    /// Replaces the set of registry members.
+    pub fn set_members(&mut self, members: Vec<Member>) {
+        let now = self.now;
+        self.members = members.into_iter().map(|m| (m.node, m)).collect();
+        for node in self.members.keys() {
+            self.peers.entry(*node).or_insert(PeerState {
+                last_seen: now,
+                free_bytes: 0,
+                failures: 0,
+            });
+        }
+    }
+
+    /// Redundancy plan for the reliable nodes not known to be dead.
+    ///
+    /// # Errors
+    ///
+    /// Fails if no reliable node is alive.
+    pub fn plan(&self) -> Result<RedundancyPlan, rednet_core::redundancy::PlanError> {
+        // Absent nodes still count: a short outage must not trigger a
+        // re-encoding. Only dead or distrusted nodes shrink the plan.
+        let alive = self
+            .members
+            .values()
+            .filter(|m| m.reliable && !self.is_dead(m.node) && !self.is_suspect(m.node))
+            .count();
+        self.config
+            .policy
+            .plan(u16::try_from(alive).unwrap_or(u16::MAX))
+    }
+
+    /// Takes the outputs produced since the last call.
+    pub fn drain(&mut self) -> Vec<Output> {
+        core::mem::take(&mut self.outbox)
+    }
+
+    /// Starts uploading an object encoded with [`Self::plan`]'s scheme.
+    ///
+    /// Completion is reported by [`Event::Durable`] or [`Event::PutFailed`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the fragments do not match the manifest or cannot be placed.
+    pub fn put(&mut self, manifest: Manifest, fragments: Vec<Fragment>) -> Result<(), ClientError> {
+        let object = manifest.id();
+        if fragments.len() != manifest.fragment_digests().len()
+            || fragments
+                .iter()
+                .zip(0u16..)
+                .any(|(f, i)| f.index() != i || !manifest.is_intact(f))
+        {
+            return Err(ClientError::InvalidFragments);
+        }
+        let holders = self.choose(&manifest, fragments.len(), &[])?;
+        let located = Located {
+            placement: PlacementRecord {
+                object,
+                epoch: 1,
+                holders,
+                owner: self.id,
+            },
+            manifest,
+        };
+        let pending = (0..u16::try_from(fragments.len()).unwrap_or(u16::MAX)).collect();
+        let upload = Upload {
+            located,
+            fragments,
+            pending,
+            started: self.now,
+            attempts: 1,
+        };
+        self.send_upload(&upload, None);
+        self.uploads.insert(object, upload);
+        self.flush();
+        Ok(())
+    }
+
+    /// Starts reading an object of the catalog.
+    ///
+    /// Completion is reported by [`Event::Fetched`] or [`Event::FetchFailed`].
+    ///
+    /// # Errors
+    ///
+    /// Fails if the object is unknown to this node.
+    pub fn get(&mut self, object: Digest) -> Result<(), ClientError> {
+        let located = self
+            .catalog
+            .get(&object)
+            .cloned()
+            .ok_or(ClientError::UnknownObject)?;
+        self.start_read(located, false);
+        self.flush();
+        Ok(())
+    }
+
+    /// Remembers an object owned by this node's user (e.g. after a restore).
+    pub fn remember(&mut self, located: Located) {
+        self.catalog.insert(located.placement.object, located);
+    }
+
+    /// Handles a message from `from`.
+    pub fn handle(&mut self, now: Time, from: NodeId, message: Message) {
+        self.now = self.now.max(now);
+        self.receive(from, message);
+        self.flush();
+    }
+
+    /// Advances the clock and runs periodic work.
+    pub fn tick(&mut self, now: Time) {
+        self.now = self.now.max(now);
+        if self.now - self.last_heartbeat >= self.config.heartbeat_every {
+            self.last_heartbeat = self.now;
+            let others: Vec<NodeId> = self
+                .members
+                .keys()
+                .copied()
+                .filter(|n| *n != self.id)
+                .collect();
+            for node in others {
+                self.send(node, Message::Ping);
+            }
+        }
+        self.expire();
+        if self.now - self.last_audit >= self.config.audit_every {
+            self.last_audit = self.now;
+            self.audit();
+        }
+        if self.now - self.last_scan >= self.config.scan_every {
+            self.last_scan = self.now;
+            self.scan();
+        }
+        self.flush();
+    }
+
+    // ----- plumbing -------------------------------------------------------
+
+    fn send(&mut self, to: NodeId, message: Message) {
+        if to == self.id {
+            self.loopback.push(message);
+        } else {
+            self.outbox.push(Output::Send { to, message });
+        }
+    }
+
+    fn emit(&mut self, event: Event) {
+        self.outbox.push(Output::Event(event));
+    }
+
+    fn flush(&mut self) {
+        while !self.loopback.is_empty() {
+            let messages = core::mem::take(&mut self.loopback);
+            for message in messages {
+                self.receive(self.id, message);
+            }
+        }
+    }
+
+    fn request(&mut self, pending: Pending) -> u64 {
+        self.next_request += 1;
+        self.requests.insert(self.next_request, (pending, self.now));
+        self.next_request
+    }
+
+    fn free_bytes(&self) -> u64 {
+        self.config
+            .capacity_bytes
+            .saturating_sub(self.store.used_bytes())
+    }
+
+    fn unseen_for(&self, node: NodeId) -> Time {
+        if node == self.id {
+            return 0;
+        }
+        self.peers
+            .get(&node)
+            .map_or(Time::MAX, |p| self.now.saturating_sub(p.last_seen))
+    }
+
+    fn is_alive(&self, node: NodeId) -> bool {
+        self.unseen_for(node) < self.config.absent_after
+    }
+
+    fn is_dead(&self, node: NodeId) -> bool {
+        self.unseen_for(node) >= self.config.dead_after
+    }
+
+    fn is_suspect(&self, node: NodeId) -> bool {
+        self.peers
+            .get(&node)
+            .is_some_and(|p| p.failures >= self.config.suspect_after_failures)
+    }
+
+    fn placement_candidates(&self) -> Vec<Candidate> {
+        self.members
+            .values()
+            .filter(|m| m.reliable && self.is_alive(m.node) && !self.is_suspect(m.node))
+            .map(|m| Candidate {
+                node: m.node,
+                domain: m.domain.clone(),
+                free_bytes: if m.node == self.id {
+                    self.free_bytes()
+                } else {
+                    self.peers.get(&m.node).map_or(0, |p| p.free_bytes)
+                },
+            })
+            .collect()
+    }
+
+    /// Chooses holders for `count` fragments of `manifest`, avoiding `keep`.
+    fn choose(
+        &self,
+        manifest: &Manifest,
+        count: usize,
+        keep: &[NodeId],
+    ) -> Result<Vec<NodeId>, ClientError> {
+        let tolerated = match manifest.scheme() {
+            Scheme::ErasureCoding { data, total } => total - data,
+            Scheme::Replication { copies } => copies.saturating_sub(1),
+        };
+        let placement = placement::place(
+            Request {
+                object: manifest.id(),
+                fragments: u16::try_from(count).unwrap_or(u16::MAX),
+                fragment_len: manifest.fragment_len(),
+                max_per_domain: tolerated.max(1),
+                already_placed: keep,
+            },
+            &self.placement_candidates(),
+        )?;
+        Ok(placement.nodes)
+    }
+
+    fn data_count(manifest: &Manifest) -> usize {
+        match manifest.scheme() {
+            Scheme::ErasureCoding { data, .. } => usize::from(data),
+            Scheme::Replication { .. } => 1,
+        }
+    }
+
+    // ----- message handling ----------------------------------------------
+
+    fn receive(&mut self, from: NodeId, message: Message) {
+        if let Some(peer) = self.peers.get_mut(&from) {
+            peer.last_seen = self.now;
+        }
+        match message {
+            Message::Ping => {
+                let free_bytes = self.free_bytes();
+                self.send(from, Message::Pong { free_bytes });
+            }
+            Message::Pong { free_bytes } => {
+                if let Some(peer) = self.peers.get_mut(&from) {
+                    peer.free_bytes = free_bytes;
+                }
+            }
+            Message::Store { located, fragment } => self.on_store(from, located, fragment),
+            Message::Stored {
+                object,
+                epoch,
+                index,
+            } => self.on_stored(from, object, epoch, index),
+            Message::StoreRefused {
+                object,
+                epoch,
+                index,
+                ..
+            } => {
+                self.on_refused(from, object, epoch, index);
+            }
+            Message::Commit(located) => self.on_commit(from, located),
+            Message::Version { object, epoch, tag } => self.on_version(from, object, epoch, tag),
+            Message::Locate { object } => {
+                if let Some(located) = self
+                    .objects
+                    .get(&object)
+                    .or_else(|| self.catalog.get(&object))
+                {
+                    let located = located.clone();
+                    self.send(from, Message::Commit(located));
+                }
+            }
+            Message::Fetch {
+                request,
+                object,
+                index,
+            } => {
+                let fragment = self.fragment(object, index);
+                self.send(from, Message::FetchReply { request, fragment });
+            }
+            Message::FetchReply { request, fragment } => self.on_fetch_reply(request, fragment),
+            Message::Challenge {
+                request,
+                object,
+                index,
+                chunk,
+            } => {
+                let proof = self
+                    .fragment(object, index)
+                    .and_then(|f| proof::prove(f.bytes(), chunk).ok());
+                self.send(from, Message::ChallengeReply { request, proof });
+            }
+            Message::ChallengeReply { request, proof } => {
+                self.on_challenge_reply(request, proof.as_deref())
+            }
+        }
+    }
+
+    /// Committed fragment `index` of `object`, if held.
+    fn fragment(&self, object: Digest, index: u16) -> Option<Fragment> {
+        let located = self.objects.get(&object)?;
+        let key = SlotKey {
+            object,
+            epoch: located.placement.epoch,
+            index,
+        };
+        self.store.get(&key).ok().flatten()
+    }
+
+    fn on_store(&mut self, from: NodeId, located: Located, fragment: Fragment) {
+        let object = located.placement.object;
+        let epoch = located.placement.epoch;
+        let index = fragment.index();
+        let refuse = |reason| Message::StoreRefused {
+            object,
+            epoch,
+            index,
+            reason,
+        };
+        let valid = located.manifest.registry() == self.config.registry
+            && located.manifest.id() == object
+            && located.placement.holders.len() == located.manifest.fragment_digests().len()
+            && located.placement.holders.get(usize::from(index)) == Some(&self.id)
+            && located.manifest.is_intact(&fragment);
+        if !valid {
+            self.send(from, refuse(Refusal::Invalid));
+            return;
+        }
+        let key = SlotKey {
+            object,
+            epoch,
+            index,
+        };
+        let already = self.store.get(&key).ok().flatten().is_some();
+        if !already && fragment.bytes().len() as u64 > self.free_bytes() {
+            self.send(from, refuse(Refusal::Full));
+            return;
+        }
+        if self.store.put(key, fragment).is_err() {
+            self.send(from, refuse(Refusal::Full));
+            return;
+        }
+        self.staged.insert((object, epoch), (located, self.now));
+        self.send(
+            from,
+            Message::Stored {
+                object,
+                epoch,
+                index,
+            },
+        );
+    }
+
+    fn on_stored(&mut self, from: NodeId, object: Digest, epoch: u64, index: u16) {
+        if let Some(upload) = self.uploads.get_mut(&object)
+            && upload.located.placement.epoch == epoch
+            && upload.located.placement.holders.get(usize::from(index)) == Some(&from)
+        {
+            upload.pending.remove(&index);
+            if upload.pending.is_empty()
+                && let Some(upload) = self.uploads.remove(&object)
+            {
+                self.commit_everywhere(&upload.located, &[]);
+                self.catalog.insert(object, upload.located);
+                self.emit(Event::Durable { object });
+            }
+            return;
+        }
+        let Some(repair) = self.repairs.get_mut(&object) else {
+            return;
+        };
+        let RepairPhase::Storing { next, pending, .. } = &mut repair.phase else {
+            return;
+        };
+        if next.placement.epoch != epoch
+            || next.placement.holders.get(usize::from(index)) != Some(&from)
+        {
+            return;
+        }
+        pending.remove(&index);
+        if pending.is_empty()
+            && let Some(repair) = self.repairs.remove(&object)
+            && let RepairPhase::Storing { next, previous, .. } = repair.phase
+        {
+            self.commit_everywhere(&next, &previous);
+            match repair.kind {
+                RepairKind::Rebuild { .. } => self.emit(Event::Repaired {
+                    object,
+                    epoch: next.placement.epoch,
+                }),
+                RepairKind::Reencode { scheme } => self.emit(Event::Reencoded { object, scheme }),
+            }
+        }
+    }
+
+    fn on_refused(&mut self, from: NodeId, object: Digest, epoch: u64, index: u16) {
+        if let Some(upload) = self.uploads.get(&object)
+            && upload.located.placement.epoch == epoch
+            && upload.located.placement.holders.get(usize::from(index)) == Some(&from)
+        {
+            self.retry_upload(object);
+            return;
+        }
+        if let Some(repair) = self.repairs.get(&object)
+            && matches!(&repair.phase, RepairPhase::Storing { next, .. } if next.placement.epoch == epoch)
+        {
+            // Abandon; the next scan will choose other nodes.
+            self.repairs.remove(&object);
+        }
+    }
+
+    /// Sends a commit to every holder (old and new) and the owner.
+    fn commit_everywhere(&mut self, located: &Located, previous: &[NodeId]) {
+        let mut recipients: BTreeSet<NodeId> = located.placement.holders.iter().copied().collect();
+        recipients.extend(previous.iter().copied());
+        recipients.insert(located.placement.owner);
+        for node in recipients {
+            self.send(node, Message::Commit(located.clone()));
+        }
+    }
+
+    fn on_commit(&mut self, from: NodeId, located: Located) {
+        let object = located.placement.object;
+        if located.manifest.registry() != self.config.registry
+            || located.manifest.id() != object
+            || located.placement.holders.len() != located.manifest.fragment_digests().len()
+        {
+            return;
+        }
+        // Owner side: track the latest placement of our own objects.
+        if let Some(known) = self.catalog.get(&object)
+            && located.is_newer_than(known)
+        {
+            self.catalog.insert(object, located.clone());
+            if self
+                .reads
+                .get(&object)
+                .is_some_and(|r| !r.got.is_empty() || r.located_again)
+            {
+                self.start_read(located.clone(), true);
+            }
+        }
+        let current = self.objects.get(&object).cloned();
+        if let Some(current) = &current {
+            if *current == located {
+                return;
+            }
+            if !located.is_newer_than(current) {
+                // The sender is behind: bring it up to date.
+                self.send(from, Message::Commit(current.clone()));
+                return;
+            }
+        }
+        let mine: Vec<u16> = located.placement.indices_of(self.id).collect();
+        let staged = self.staged.contains_key(&(object, located.placement.epoch));
+        if current.is_none() && !staged && mine.is_empty() {
+            return;
+        }
+        let epoch = located.placement.epoch;
+        for index in &mine {
+            let key = SlotKey {
+                object,
+                epoch,
+                index: *index,
+            };
+            if self.store.get(&key).ok().flatten().is_some() {
+                continue;
+            }
+            // Unchanged slot: promote the fragment from the previous epoch.
+            let promoted = current.as_ref().and_then(|c| {
+                let old = SlotKey {
+                    object,
+                    epoch: c.placement.epoch,
+                    index: *index,
+                };
+                self.store.get(&old).ok().flatten()
+            });
+            match promoted {
+                Some(fragment) if located.manifest.is_intact(&fragment) => {
+                    let _ = self.store.put(key, fragment);
+                }
+                _ => {
+                    self.missing.insert((object, *index));
+                }
+            }
+        }
+        for key in self.store.keys().unwrap_or_default() {
+            if key.object == object
+                && (key.epoch != epoch || !mine.contains(&key.index))
+                && key.epoch <= epoch
+            {
+                let _ = self.store.remove(&key);
+            }
+        }
+        self.staged.retain(|(o, e), _| *o != object || *e > epoch);
+        let still_missing: BTreeSet<u16> = mine
+            .iter()
+            .copied()
+            .filter(|i| !self.has(object, epoch, *i))
+            .collect();
+        self.missing
+            .retain(|(o, i)| *o != object || still_missing.contains(i));
+        if mine.is_empty() {
+            self.objects.remove(&object);
+        } else {
+            self.objects.insert(object, located);
+        }
+    }
+
+    fn has(&self, object: Digest, epoch: u64, index: u16) -> bool {
+        self.store
+            .get(&SlotKey {
+                object,
+                epoch,
+                index,
+            })
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    fn on_version(&mut self, from: NodeId, object: Digest, epoch: u64, tag: [u8; 32]) {
+        let Some(current) = self
+            .objects
+            .get(&object)
+            .or_else(|| self.catalog.get(&object))
+        else {
+            return;
+        };
+        let mine = (
+            current.placement.epoch,
+            current.placement.tag(&current.manifest),
+        );
+        if mine > (epoch, tag) {
+            let current = current.clone();
+            self.send(from, Message::Commit(current));
+        } else if mine < (epoch, tag) {
+            let (epoch, tag) = mine;
+            self.send(from, Message::Version { object, epoch, tag });
+        }
+    }
+
+    fn on_fetch_reply(&mut self, request: u64, fragment: Option<Fragment>) {
+        let Some((pending, _)) = self.requests.remove(&request) else {
+            return;
+        };
+        let Some(fragment) = fragment else { return };
+        match pending {
+            Pending::ReadFetch { object } => {
+                let Some(read) = self.reads.get_mut(&object) else {
+                    return;
+                };
+                if !read.located.manifest.is_intact(&fragment) {
+                    return;
+                }
+                read.got.insert(fragment.index(), fragment);
+                if read.got.len() >= Self::data_count(&read.located.manifest)
+                    && let Some(read) = self.reads.remove(&object)
+                {
+                    self.emit(Event::Fetched {
+                        manifest: read.located.manifest,
+                        fragments: read.got.into_values().collect(),
+                    });
+                }
+            }
+            Pending::RepairFetch { object } => {
+                let Some(repair) = self.repairs.get_mut(&object) else {
+                    return;
+                };
+                let RepairPhase::Collecting { collected } = &mut repair.phase else {
+                    return;
+                };
+                if !repair.located.manifest.is_intact(&fragment) {
+                    return;
+                }
+                collected.insert(fragment.index(), fragment);
+                if collected.len() >= Self::data_count(&repair.located.manifest) {
+                    self.advance_repair(object);
+                }
+            }
+            Pending::Audit { .. } => {}
+        }
+    }
+
+    fn on_challenge_reply(&mut self, request: u64, proof: Option<&[u8]>) {
+        let Some((
+            Pending::Audit {
+                holder,
+                object,
+                index,
+                chunk,
+                digest,
+            },
+            _,
+        )) = self.requests.remove(&request)
+        else {
+            return;
+        };
+        let passed = proof.is_some_and(|p| proof::verify(digest, chunk, p));
+        if let Some(peer) = self.peers.get_mut(&holder) {
+            if passed {
+                peer.failures = 0;
+            } else {
+                peer.failures += 1;
+            }
+        }
+        if !passed {
+            self.missing.insert((object, index));
+            self.emit(Event::AuditFailed {
+                peer: holder,
+                object,
+                index,
+            });
+        }
+    }
+
+    // ----- client ---------------------------------------------------------
+
+    fn send_upload(&mut self, upload: &Upload, only: Option<&BTreeSet<u16>>) {
+        for index in &upload.pending {
+            if only.is_some_and(|set| !set.contains(index)) {
+                continue;
+            }
+            let i = usize::from(*index);
+            let (Some(holder), Some(fragment)) = (
+                upload.located.placement.holders.get(i),
+                upload.fragments.get(i),
+            ) else {
+                continue;
+            };
+            self.send(
+                *holder,
+                Message::Store {
+                    located: upload.located.clone(),
+                    fragment: fragment.clone(),
+                },
+            );
+        }
+    }
+
+    /// Moves the pending fragments of an upload to other nodes.
+    fn retry_upload(&mut self, object: Digest) {
+        let Some(mut upload) = self.uploads.remove(&object) else {
+            return;
+        };
+        if upload.attempts >= 3 {
+            self.emit(Event::PutFailed { object });
+            return;
+        }
+        upload.attempts += 1;
+        upload.started = self.now;
+        let failed: Vec<NodeId> = upload
+            .pending
+            .iter()
+            .filter_map(|i| {
+                upload
+                    .located
+                    .placement
+                    .holders
+                    .get(usize::from(*i))
+                    .copied()
+            })
+            .collect();
+        let keep: Vec<NodeId> = upload
+            .located
+            .placement
+            .holders
+            .iter()
+            .zip(0u16..)
+            .filter(|(_, i)| !upload.pending.contains(i))
+            .map(|(n, _)| *n)
+            .chain(failed.iter().copied())
+            .collect();
+        let Ok(replacements) = self.choose(&upload.located.manifest, upload.pending.len(), &keep)
+        else {
+            self.emit(Event::PutFailed { object });
+            return;
+        };
+        for (index, node) in upload.pending.iter().zip(replacements) {
+            if let Some(slot) = upload
+                .located
+                .placement
+                .holders
+                .get_mut(usize::from(*index))
+            {
+                *slot = node;
+            }
+        }
+        self.send_upload(&upload, None);
+        self.uploads.insert(object, upload);
+    }
+
+    fn start_read(&mut self, located: Located, located_again: bool) {
+        let object = located.placement.object;
+        for (holder, index) in located.placement.holders.iter().zip(0u16..) {
+            let request = self.request(Pending::ReadFetch { object });
+            self.send(
+                *holder,
+                Message::Fetch {
+                    request,
+                    object,
+                    index,
+                },
+            );
+        }
+        self.reads.insert(
+            object,
+            Read {
+                located,
+                got: BTreeMap::new(),
+                started: self.now,
+                located_again,
+            },
+        );
+    }
+
+    // ----- periodic work ---------------------------------------------------
+
+    fn expire(&mut self) {
+        let now = self.now;
+        let timeout = self.config.request_timeout;
+        self.requests.retain(|_, (_, sent)| now - *sent < timeout);
+
+        let late: Vec<Digest> = self
+            .uploads
+            .iter()
+            .filter(|(_, u)| now - u.started >= timeout)
+            .map(|(o, _)| *o)
+            .collect();
+        for object in late {
+            self.retry_upload(object);
+        }
+
+        let late: Vec<Digest> = self
+            .reads
+            .iter()
+            .filter(|(_, r)| now - r.started >= timeout)
+            .map(|(o, _)| *o)
+            .collect();
+        for object in late {
+            let Some(read) = self.reads.remove(&object) else {
+                continue;
+            };
+            if read.located_again {
+                self.emit(Event::FetchFailed { object });
+            } else {
+                // Placement may have changed while we were away: ask around.
+                let members: Vec<NodeId> = self
+                    .members
+                    .keys()
+                    .copied()
+                    .filter(|n| *n != self.id)
+                    .collect();
+                for node in members {
+                    self.send(node, Message::Locate { object });
+                }
+                self.reads.insert(
+                    object,
+                    Read {
+                        started: now,
+                        located_again: true,
+                        ..read
+                    },
+                );
+            }
+        }
+
+        self.repairs.retain(|_, r| now - r.started < 3 * timeout);
+
+        let ttl = self.config.stage_ttl;
+        let stale: Vec<(Digest, u64)> = self
+            .staged
+            .iter()
+            .filter(|(_, (_, at))| now - *at >= ttl)
+            .map(|(k, _)| *k)
+            .collect();
+        for (object, epoch) in stale {
+            self.staged.remove(&(object, epoch));
+            let committed = self.objects.get(&object).map(|l| l.placement.epoch);
+            if committed != Some(epoch) {
+                for key in self.store.keys().unwrap_or_default() {
+                    if key.object == object && key.epoch == epoch {
+                        let _ = self.store.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn audit(&mut self) {
+        let targets: Vec<(Digest, u16, NodeId, Digest, u64)> = self
+            .objects
+            .values()
+            .flat_map(|l| {
+                l.placement
+                    .holders
+                    .iter()
+                    .zip(0u16..)
+                    .filter(|(h, _)| **h != self.id)
+                    .filter_map(|(h, i)| {
+                        let digest = *l.manifest.fragment_digests().get(usize::from(i))?;
+                        Some((l.placement.object, i, *h, digest, l.manifest.fragment_len()))
+                    })
+            })
+            .filter(|(_, _, h, _, _)| self.is_alive(*h))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let pick = usize::try_from(self.rng.below(targets.len() as u64)).unwrap_or(0);
+        let Some(&(object, index, holder, digest, len)) = targets.get(pick) else {
+            return;
+        };
+        let chunk = self.rng.below(proof::chunk_count(len));
+        let request = self.request(Pending::Audit {
+            holder,
+            object,
+            index,
+            chunk,
+            digest,
+        });
+        self.send(
+            holder,
+            Message::Challenge {
+                request,
+                object,
+                index,
+                chunk,
+            },
+        );
+    }
+
+    fn scan(&mut self) {
+        let target = self.plan().ok().map(|p| p.scheme());
+        let objects: Vec<Located> = self.objects.values().cloned().collect();
+        for located in objects {
+            let object = located.placement.object;
+            // Anti-entropy with the other holders.
+            let (epoch, tag) = (
+                located.placement.epoch,
+                located.placement.tag(&located.manifest),
+            );
+            let others: BTreeSet<NodeId> = located
+                .placement
+                .holders
+                .iter()
+                .copied()
+                .filter(|h| *h != self.id)
+                .collect();
+            for holder in others {
+                self.send(holder, Message::Version { object, epoch, tag });
+            }
+
+            if self.repairs.contains_key(&object)
+                || self.repairs.len() >= self.config.max_concurrent_repairs
+            {
+                continue;
+            }
+            let k = Self::data_count(&located.manifest);
+            let mut lost = BTreeSet::new();
+            let mut absent = BTreeSet::new();
+            for (holder, index) in located.placement.holders.iter().zip(0u16..) {
+                if self.is_dead(*holder)
+                    || self.is_suspect(*holder)
+                    || self.missing.contains(&(object, index))
+                {
+                    lost.insert(index);
+                } else if !self.is_alive(*holder) {
+                    absent.insert(index);
+                }
+            }
+            let healthy = located.placement.holders.len() - lost.len() - absent.len();
+            if healthy <= k {
+                lost.extend(absent.iter().copied());
+            }
+            let good: Vec<(u16, NodeId)> = located
+                .placement
+                .holders
+                .iter()
+                .zip(0u16..)
+                .filter(|(_, i)| !lost.contains(i))
+                .map(|(h, i)| (i, *h))
+                .collect();
+            let leader = good
+                .iter()
+                .map(|(_, h)| *h)
+                .max_by_key(|h| placement::score(object, *h));
+            if leader != Some(self.id) {
+                continue;
+            }
+            let kind = match target {
+                Some(scheme) if scheme != located.manifest.scheme() => {
+                    RepairKind::Reencode { scheme }
+                }
+                _ if !lost.is_empty() => RepairKind::Rebuild { lost },
+                _ => continue,
+            };
+            self.start_repair(located, kind, &good);
+        }
+    }
+
+    fn start_repair(&mut self, located: Located, kind: RepairKind, good: &[(u16, NodeId)]) {
+        let object = located.placement.object;
+        let epoch = located.placement.epoch;
+        let mut collected = BTreeMap::new();
+        for index in located.placement.indices_of(self.id) {
+            if let Ok(Some(fragment)) = self.store.get(&SlotKey {
+                object,
+                epoch,
+                index,
+            }) && located.manifest.is_intact(&fragment)
+            {
+                collected.insert(index, fragment);
+            }
+        }
+        let k = Self::data_count(&located.manifest);
+        self.repairs.insert(
+            object,
+            Repair {
+                located,
+                kind,
+                phase: RepairPhase::Collecting { collected },
+                started: self.now,
+            },
+        );
+        let enough = self.repairs.get(&object).is_some_and(
+            |r| matches!(&r.phase, RepairPhase::Collecting { collected } if collected.len() >= k),
+        );
+        if enough {
+            self.advance_repair(object);
+            return;
+        }
+        for (index, holder) in good {
+            if *holder == self.id {
+                continue;
+            }
+            let request = self.request(Pending::RepairFetch { object });
+            self.send(
+                *holder,
+                Message::Fetch {
+                    request,
+                    object,
+                    index: *index,
+                },
+            );
+        }
+    }
+
+    /// Enough fragments collected: rebuild or re-encode, then stage.
+    fn advance_repair(&mut self, object: Digest) {
+        let Some(mut repair) = self.repairs.remove(&object) else {
+            return;
+        };
+        let RepairPhase::Collecting { collected } = &repair.phase else {
+            return;
+        };
+        let collected: Vec<Fragment> = collected.values().cloned().collect();
+        let previous = repair.located.placement.holders.clone();
+        let staged = match &repair.kind {
+            RepairKind::Rebuild { lost } => self.plan_rebuild(&repair.located, lost, &collected),
+            RepairKind::Reencode { scheme } => {
+                self.plan_reencode(&repair.located, *scheme, &collected)
+            }
+        };
+        let Some((next, fragments, pending)) = staged else {
+            return;
+        };
+        for index in &pending {
+            let i = usize::from(*index);
+            if let (Some(holder), Some(fragment)) =
+                (next.placement.holders.get(i), fragments.get(i))
+            {
+                self.send(
+                    *holder,
+                    Message::Store {
+                        located: next.clone(),
+                        fragment: fragment.clone(),
+                    },
+                );
+            }
+        }
+        repair.phase = RepairPhase::Storing {
+            next: Box::new(next),
+            pending,
+            previous,
+        };
+        repair.started = self.now;
+        self.repairs.insert(object, repair);
+    }
+
+    fn plan_rebuild(
+        &self,
+        located: &Located,
+        lost: &BTreeSet<u16>,
+        collected: &[Fragment],
+    ) -> Option<(Located, Vec<Fragment>, BTreeSet<u16>)> {
+        let fragments = rebuild(&located.manifest, collected).ok()?;
+        let keep: Vec<NodeId> = located
+            .placement
+            .holders
+            .iter()
+            .zip(0u16..)
+            .filter(|(_, i)| !lost.contains(i))
+            .map(|(h, _)| *h)
+            .collect();
+        let replacements = self.choose(&located.manifest, lost.len(), &keep).ok()?;
+        let mut next = located.clone();
+        next.placement.epoch += 1;
+        for (index, node) in lost.iter().zip(replacements) {
+            *next.placement.holders.get_mut(usize::from(*index))? = node;
+        }
+        Some((next, fragments, lost.clone()))
+    }
+
+    fn plan_reencode(
+        &self,
+        located: &Located,
+        scheme: Scheme,
+        collected: &[Fragment],
+    ) -> Option<(Located, Vec<Fragment>, BTreeSet<u16>)> {
+        let (manifest, fragments) = reencode(&located.manifest, collected, scheme).ok()?;
+        let holders = self.choose(&manifest, fragments.len(), &[]).ok()?;
+        let pending = (0..u16::try_from(fragments.len()).ok()?).collect();
+        let next = Located {
+            manifest,
+            placement: PlacementRecord {
+                object: located.placement.object,
+                epoch: located.placement.epoch + 1,
+                holders,
+                owner: located.placement.owner,
+            },
+        };
+        Some((next, fragments, pending))
+    }
+}

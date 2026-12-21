@@ -160,6 +160,15 @@ Lisible par les hébergeurs, il ne révèle ni le nom, ni le contenu, ni le prop
 - Le réencodage (changement de `k`/`n`) utilise le même mécanisme.
 - Un nœud absent n'est pas immédiatement considéré comme mort : délais distincts « absent » / « mort » pour éviter des réparations inutiles.
 
+### 6.5 bis Protocole entre nœuds
+
+- Le nœud est une **machine à états sans-IO** (`rednet-node`) : messages et ticks d'horloge en entrée, messages et événements en sortie. La même logique tourne dans la simulation et dans le démon.
+- **Écriture en deux phases** : le client envoie chaque fragment, l'hébergeur le *met en attente* sous l'époque de placement ; quand tous ont acquitté, le client diffuse un **commit**. L'objet n'est durable (et ne peut quitter le cache local) qu'après le commit. Un fragment en attente jamais validé est supprimé après un délai.
+- Chaque réparation ou réencodage crée une **nouvelle époque** de placement. Entre deux placements d'un même objet, l'époque la plus haute l'emporte, puis une empreinte du placement. Les hébergeurs échangent périodiquement leur version (**anti-entropie**) : un nœud en retard (revenu après une panne, ou ayant suivi un responsable concurrent) se met à jour et supprime ses fragments obsolètes.
+- Le **plan de redondance** compte les nœuds fiables qui ne sont pas *morts* ni suspects : une absence courte ne déclenche aucun réencodage. Les nouveaux fragments ne sont placés que sur des nœuds joignables.
+- **Réparation urgente** : si les hébergeurs sains d'un objet tombent à k, les absents sont traités comme perdus sans attendre le délai de mort.
+- Un client qui ne trouve plus un objet (placement changé pendant son absence) interroge tous les membres (`Locate`).
+
 ### 6.6 Quotas
 
 - Quota **proportionnel à l'espace fourni et prouvé**, multiplié par le ratio `k/n` du registre.
@@ -169,7 +178,7 @@ Lisible par les hébergeurs, il ne révèle ni le nom, ni le contenu, ni le prop
 
 ### 6.7 Preuves de stockage
 
-Défis aléatoires périodiques (« hash du bloc X avec ce nonce »), fréquence réglable par le registre (défaut : quelques défis par jour et par nœud). Un nœud qui échoue perd sa fiabilité puis est exclu du placement.
+Défis aléatoires périodiques, fréquence réglable par le registre. Chaque hébergeur défie les **autres hébergeurs des objets qu'il héberge** : il demande un bloc de 1 Kio tiré au hasard dans un fragment, et l'hébergeur répond par ce bloc et son chemin dans l'arbre BLAKE3 (**tranche Bao**), vérifiée contre l'empreinte du fragment du manifeste. Le vérificateur n'a besoin ni des données ni de la clé. Un fragment absent ou faux est marqué perdu et réparé ; après plusieurs échecs consécutifs, le nœud est **suspect** : exclu du placement et ses fragments reconstruits ailleurs.
 
 ### 6.8 Versionnage des formats
 

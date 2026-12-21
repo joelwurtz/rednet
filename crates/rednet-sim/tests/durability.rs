@@ -1,0 +1,262 @@
+//! Durability scenarios: the central invariant of `docs/design.md` §13.
+
+use rednet_core::redundancy::{RedundancyPolicy, Scheme};
+use rednet_node::Event;
+use rednet_sim::Sim;
+
+fn photo(n: u8) -> Vec<u8> {
+    (0..20_000u32)
+        .map(|i| i.to_le_bytes()[0].wrapping_mul(31).wrapping_add(n))
+        .collect()
+}
+
+fn registry(seed: u64, nodes: usize) -> (Sim, Vec<rednet_core::placement::NodeId>) {
+    let mut sim = Sim::new(seed, RedundancyPolicy::default());
+    let ids = sim.add_nodes(nodes);
+    sim.warm_up();
+    (sim, ids)
+}
+
+#[test]
+fn uploaded_object_is_durable_and_readable_back() {
+    let (mut sim, nodes) = registry(1, 10);
+
+    let object = sim.put(nodes[0], &photo(1));
+
+    assert!(sim.fully_healthy(object));
+    assert_eq!(
+        sim.scheme(object),
+        Some(Scheme::ErasureCoding { data: 7, total: 10 })
+    );
+    assert_eq!(sim.get(nodes[0], object), Some(photo(1)));
+}
+
+#[test]
+fn object_survives_as_many_simultaneous_crashes_as_tolerated() {
+    let (mut sim, nodes) = registry(2, 10);
+    let object = sim.put(nodes[0], &photo(2));
+
+    for node in sim
+        .holders(object)
+        .into_iter()
+        .filter(|n| *n != nodes[0])
+        .take(3)
+    {
+        sim.crash(node);
+    }
+
+    assert!(sim.readable(object), "seed {}", sim.seed());
+    assert_eq!(sim.get(nodes[0], object), Some(photo(2)));
+}
+
+#[test]
+fn dead_nodes_are_replaced_so_later_failures_are_survived_too() {
+    let (mut sim, nodes) = registry(3, 10);
+    let client = nodes[0];
+    let objects: Vec<_> = (0..5).map(|i| sim.put(client, &photo(i))).collect();
+
+    // Three nodes die for good, then repair has time to run.
+    for node in &nodes[1..4] {
+        sim.crash(*node);
+    }
+    sim.run_for(120_000);
+    for object in &objects {
+        assert!(
+            sim.fully_healthy(*object),
+            "seed {}: not repaired",
+            sim.seed()
+        );
+    }
+
+    // Two more die: with 7 nodes left the policy tolerates 3 losses.
+    for node in &nodes[4..6] {
+        sim.crash(*node);
+    }
+    for object in &objects {
+        assert!(sim.readable(*object), "seed {}: data lost", sim.seed());
+        assert!(sim.get(client, *object).is_some());
+    }
+}
+
+#[test]
+fn short_outage_does_not_trigger_repair() {
+    let (mut sim, nodes) = registry(4, 10);
+    let object = sim.put(nodes[0], &photo(4));
+    let holder = sim.holders(object)[1];
+
+    sim.crash(holder);
+    sim.run_for(20_000); // absent, not dead
+    sim.restart(holder);
+    sim.run_for(20_000);
+
+    assert!(
+        !sim.events()
+            .iter()
+            .any(|(_, e)| matches!(e, Event::Repaired { .. } | Event::Reencoded { .. })),
+        "an absent node must not be repaired"
+    );
+    assert!(sim.fully_healthy(object));
+}
+
+#[test]
+fn wiped_disk_is_detected_by_audits_and_repaired() {
+    let (mut sim, nodes) = registry(5, 8);
+    let object = sim.put(nodes[0], &photo(5));
+    let victim = sim.holders(object)[2];
+
+    sim.wipe(victim);
+    sim.run_for(60_000);
+
+    assert!(sim.fully_healthy(object), "seed {}", sim.seed());
+}
+
+#[test]
+fn corrupted_fragments_are_detected_and_repaired() {
+    let (mut sim, nodes) = registry(6, 8);
+    let object = sim.put(nodes[0], &photo(6));
+    let holders = sim.holders(object);
+
+    sim.corrupt(holders[1], object);
+    sim.corrupt(holders[3], object);
+    sim.run_for(60_000);
+
+    assert!(
+        sim.events()
+            .iter()
+            .any(|(_, e)| matches!(e, Event::AuditFailed { .. })),
+        "audits should catch corruption"
+    );
+    assert!(sim.fully_healthy(object), "seed {}", sim.seed());
+}
+
+#[test]
+fn cheating_node_is_caught_and_its_fragments_rebuilt_elsewhere() {
+    let (mut sim, nodes) = registry(7, 8);
+    let cheater = nodes[5];
+    sim.make_cheater(cheater);
+
+    let object = sim.put(nodes[0], &photo(7));
+    sim.run_for(60_000);
+
+    assert!(sim.fully_healthy(object), "seed {}", sim.seed());
+    assert!(
+        !sim.holders(object).contains(&cheater),
+        "cheater still trusted"
+    );
+}
+
+#[test]
+fn losing_a_whole_house_does_not_lose_data() {
+    let mut sim = Sim::new(8, RedundancyPolicy::default());
+    let dupont: Vec<_> = (0..3).map(|_| sim.add_node("dupont", true)).collect();
+    let others = sim.add_nodes(7);
+    sim.warm_up();
+    let objects: Vec<_> = (0..10).map(|i| sim.put(others[0], &photo(i))).collect();
+
+    for node in &dupont {
+        sim.crash(*node);
+    }
+
+    for object in objects {
+        assert!(sim.readable(object), "seed {}", sim.seed());
+    }
+}
+
+#[test]
+fn small_registry_replicates_and_reencodes_when_it_grows() {
+    let (mut sim, nodes) = registry(9, 3);
+    let object = sim.put(nodes[0], &photo(9));
+    assert_eq!(sim.scheme(object), Some(Scheme::Replication { copies: 3 }));
+
+    sim.add_nodes(5);
+    sim.run_for(60_000);
+
+    assert_eq!(
+        sim.scheme(object),
+        Some(Scheme::ErasureCoding { data: 5, total: 8 })
+    );
+    assert!(sim.fully_healthy(object), "seed {}", sim.seed());
+    assert_eq!(sim.get(nodes[0], object), Some(photo(9)));
+}
+
+#[test]
+fn owner_offline_during_repair_still_finds_its_object() {
+    let (mut sim, nodes) = registry(10, 10);
+    let client = sim.add_node("laptop", false);
+    sim.warm_up();
+    let object = sim.put(client, &photo(10));
+
+    sim.crash(client);
+    for node in sim.holders(object).into_iter().take(2) {
+        sim.crash(node);
+    }
+    sim.run_for(120_000);
+    sim.restart(client);
+    sim.run_for(2_000);
+
+    assert_eq!(sim.get(client, object), Some(photo(10)));
+    let _ = nodes;
+}
+
+#[test]
+fn intermittent_clients_never_hold_fragments() {
+    let (mut sim, _) = registry(11, 6);
+    let laptop = sim.add_node("laptop", false);
+    sim.warm_up();
+
+    let object = sim.put(laptop, &photo(11));
+
+    assert!(!sim.holders(object).contains(&laptop));
+    assert_eq!(sim.used_bytes(laptop), 0);
+}
+
+/// Randomised failure schedules that stay within the policy: at most the
+/// tolerated number of nodes are down at once, and repair gets time between
+/// waves. No object may ever become unreadable.
+#[test]
+fn random_failures_within_the_threshold_never_lose_data() {
+    for seed in 100..106 {
+        let (mut sim, nodes) = registry(seed, 12);
+        let client = nodes[0];
+        let objects: Vec<_> = (0..4).map(|i| sim.put(client, &photo(i))).collect();
+        let mut down = Vec::new();
+
+        for _wave in 0..4 {
+            // Bring back some nodes, crash others (never the client).
+            if !down.is_empty() && sim.below(2) == 0 {
+                let back = down.remove(0);
+                sim.restart(back);
+            }
+            let crashes = 1 + sim.below(2);
+            for _ in 0..crashes {
+                let candidate = nodes[1 + usize::try_from(sim.below(11)).expect("small")];
+                if !down.contains(&candidate) && down.len() < 3 {
+                    sim.crash(candidate);
+                    down.push(candidate);
+                }
+            }
+            for object in &objects {
+                assert!(
+                    sim.readable(*object),
+                    "seed {seed}: object lost after a wave"
+                );
+            }
+            sim.run_for(150_000);
+            // Nodes down for good are now dead and replaced.
+            for object in &objects {
+                assert!(
+                    sim.fully_healthy(*object),
+                    "seed {seed}: not repaired after a wave"
+                );
+            }
+            // Dead nodes stay dead; start counting the next wave afresh.
+            down.clear();
+        }
+        for object in &objects {
+            assert!(
+                sim.get(client, *object).is_some(),
+                "seed {seed}: unreadable at the end"
+            );
+        }
+    }
+}
