@@ -959,6 +959,11 @@ async function notifyAllowed() {
 // Pages asked by Explorer (context menu) or Finder (File Provider actions).
 async function openAsked({ page: asked, path }) {
   if (!registry()) return;
+  // The network exists: a page asked from Explorer or Finder ends the assistant.
+  if (!$("#wizard").hidden) {
+    wizard.keepOpen = false;
+    $("#wizard").hidden = true;
+  }
   const win = T.window?.getCurrentWindow?.();
   if (win) { await win.unminimize().catch(() => {}); await win.show().catch(() => {}); await win.setFocus().catch(() => {}); }
   closeModals();
