@@ -144,6 +144,19 @@ pub trait Tree: Send + Sync {
     fn remove(&self, path: &str) -> impl Future<Output = Result<(), FsError>> + Send;
     /// Moves or renames.
     fn rename(&self, from: &str, to: &str) -> impl Future<Output = Result<(), FsError>> + Send;
+    /// Paths kept available offline on this device, when known.
+    fn offline_paths(&self) -> impl Future<Output = Result<Vec<String>, FsError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+    /// Keeps `path` (file or directory) available offline, or not.
+    fn keep_offline(
+        &self,
+        path: &str,
+        offline: bool,
+    ) -> impl Future<Output = Result<(), FsError>> + Send {
+        let _ = (path, offline);
+        async { Ok(()) }
+    }
 }
 
 impl<B: Backend> Tree for Fs<B> {

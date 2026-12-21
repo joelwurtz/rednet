@@ -4,7 +4,7 @@
 //! the local folder contains, decide what to do. The Win32 layer gathers the
 //! inputs and carries out the actions.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Kind of an entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,45 @@ pub struct Local {
     pub placeholder: bool,
     /// Whether it is unchanged since we last synchronised it.
     pub in_sync: bool,
+    /// Explorer's choice: always keep on this device (`Some(true)`), free
+    /// up space (`Some(false)`), or neither.
+    pub pinned: Option<bool>,
+}
+
+/// Keeping files available offline, between Explorer and rednet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinAction {
+    /// Explorer's choice changed: tell rednet (tree path, offline).
+    SetOffline(String, bool),
+    /// rednet's choice changed (app, command line): show it in Explorer
+    /// (local path, pinned).
+    PinLocal(String, bool),
+}
+
+/// Reconciles Explorer's pins with rednet's offline paths. `offline` is
+/// rednet's list now and `before` at the previous pass: paths that changed
+/// on rednet's side win, otherwise Explorer's explicit choices do.
+#[must_use]
+pub fn pins(
+    local: &[Local],
+    offline: &BTreeSet<String>,
+    before: &BTreeSet<String>,
+) -> Vec<PinAction> {
+    let mut actions = Vec::new();
+    for l in local {
+        let tree = format!("/{}", l.path);
+        let wanted = offline.contains(&tree);
+        if wanted != before.contains(&tree) {
+            if l.pinned != Some(wanted) {
+                actions.push(PinAction::PinLocal(l.path.clone(), wanted));
+            }
+        } else if let Some(pinned) = l.pinned
+            && pinned != wanted
+        {
+            actions.push(PinAction::SetOffline(tree, pinned));
+        }
+    }
+    actions
 }
 
 /// What to do to bring both sides together.
@@ -142,6 +181,7 @@ mod tests {
             mtime,
             placeholder,
             in_sync,
+            pinned: None,
         }
     }
 
@@ -225,6 +265,55 @@ mod tests {
                 Action::RemoveLocal("d".into())
             ]
         );
+    }
+
+    fn pinned(path: &str, pin: Option<bool>) -> Local {
+        Local {
+            pinned: pin,
+            ..local(path, Kind::File, 1, 1, true, true)
+        }
+    }
+
+    fn set(paths: &[&str]) -> BTreeSet<String> {
+        paths.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn keeping_a_file_in_explorer_keeps_it_offline() {
+        let local = [pinned("a.txt", Some(true)), pinned("b.txt", Some(false))];
+
+        let actions = pins(&local, &set(&["/b.txt"]), &set(&["/b.txt"]));
+
+        assert_eq!(
+            actions,
+            [
+                PinAction::SetOffline("/a.txt".into(), true),
+                PinAction::SetOffline("/b.txt".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_change_made_in_the_app_is_shown_in_explorer() {
+        let local = [pinned("a.txt", None), pinned("b.txt", Some(true))];
+
+        // The app just added a.txt and removed b.txt.
+        let actions = pins(&local, &set(&["/a.txt"]), &set(&["/b.txt"]));
+
+        assert_eq!(
+            actions,
+            [
+                PinAction::PinLocal("a.txt".into(), true),
+                PinAction::PinLocal("b.txt".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn agreeing_sides_need_nothing() {
+        let local = [pinned("a.txt", Some(true)), pinned("b.txt", None)];
+
+        assert!(pins(&local, &set(&["/a.txt"]), &set(&["/a.txt"])).is_empty());
     }
 
     #[test]

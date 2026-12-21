@@ -28,7 +28,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::{GUID, PCWSTR};
 
-use crate::plan::{Action, Kind, Local, Remote, plan};
+use crate::plan::{Action, Kind, Local, PinAction, Remote, pins, plan};
 
 /// Identifies rednet as a sync provider.
 const PROVIDER_ID: GUID = GUID::from_u128(0x6f7e_9c3a_1d24_4e8b_9b0e_5a1c_2d3e_4f50);
@@ -53,7 +53,13 @@ struct Context<T: Tree + 'static> {
     fs: Arc<T>,
     runtime: Handle,
     root: PathBuf,
+    /// rednet's offline paths at the previous pass (see [`pins`]).
+    offline_before: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
+
+/// Explorer's "Always keep on this device" and "Free up space".
+const FILE_ATTRIBUTE_PINNED: u32 = 0x0008_0000;
+const FILE_ATTRIBUTE_UNPINNED: u32 = 0x0010_0000;
 
 /// A connected sync root; disconnects when dropped.
 pub struct CloudMount {
@@ -306,10 +312,11 @@ impl Drop for Closing {
     }
 }
 
-/// Placeholder state of a local file: (is a placeholder, is in sync).
-fn placeholder_state(path: &Path) -> (bool, bool) {
+/// Placeholder state of a local file: (is a placeholder, is in sync,
+/// Explorer's pin choice).
+fn placeholder_state(path: &Path) -> (bool, bool, Option<bool>) {
     let Ok(handle) = open(path, false) else {
-        return (false, false);
+        return (false, false, None);
     };
     let handle = Closing(handle);
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
@@ -323,15 +330,41 @@ fn placeholder_state(path: &Path) -> (bool, bool) {
         )
     };
     if got.is_err() {
-        return (false, false);
+        return (false, false, None);
     }
+    let pinned = if tag.FileAttributes & FILE_ATTRIBUTE_PINNED != 0 {
+        Some(true)
+    } else if tag.FileAttributes & FILE_ATTRIBUTE_UNPINNED != 0 {
+        Some(false)
+    } else {
+        None
+    };
     // SAFETY: pure function of its arguments.
     let state =
         unsafe { CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes, tag.ReparseTag) };
     (
         state.0 & CF_PLACEHOLDER_STATE_PLACEHOLDER.0 != 0,
         state.0 & CF_PLACEHOLDER_STATE_IN_SYNC.0 != 0,
+        pinned,
     )
+}
+
+/// Shows rednet's offline choice in Explorer (recursively for folders).
+fn set_pin(root: &Path, path: &str, pinned: bool) -> windows::core::Result<()> {
+    let local = root.join(path.replace('/', "\\"));
+    let flags = if local.is_dir() {
+        CF_SET_PIN_FLAG_RECURSE
+    } else {
+        CF_SET_PIN_FLAG_NONE
+    };
+    let state = if pinned {
+        CF_PIN_STATE_PINNED
+    } else {
+        CF_PIN_STATE_UNSPECIFIED
+    };
+    let handle = Closing(open(&local, true)?);
+    // SAFETY: the handle is open for the call; no overlapped I/O.
+    unsafe { CfSetPinState(handle.0, state, flags, None) }
 }
 
 fn metadata(remote: &Remote) -> CF_FS_METADATA {
@@ -452,7 +485,7 @@ fn local_entries(root: &Path) -> Vec<Local> {
             let rel = relative.join(entry.file_name());
             let Ok(meta) = entry.metadata() else { continue };
             let path = rel.to_string_lossy().replace('\\', "/");
-            let (placeholder, in_sync) = placeholder_state(&root.join(&rel));
+            let (placeholder, in_sync, pinned) = placeholder_state(&root.join(&rel));
             let kind = if meta.is_dir() { Kind::Dir } else { Kind::File };
             let mtime = meta
                 .modified()
@@ -469,6 +502,7 @@ fn local_entries(root: &Path) -> Vec<Local> {
                 mtime,
                 placeholder,
                 in_sync,
+                pinned,
             });
         }
     }
@@ -578,6 +612,42 @@ fn reconcile<T: Tree>(ctx: &Context<T>) {
             Err(e) => tracing::warn!(?action, error = %e, "synchronisation step failed"),
         }
     }
+    sync_pins(ctx, &local);
+}
+
+/// Aligns Explorer's "Always keep on this device" with rednet's offline
+/// paths, in whichever direction changed.
+fn sync_pins<T: Tree>(ctx: &Context<T>, local: &[Local]) {
+    let Ok(offline) = ctx.runtime.block_on(ctx.fs.offline_paths()) else {
+        return;
+    };
+    let mut now: std::collections::BTreeSet<String> = offline.into_iter().collect();
+    let Ok(mut before) = ctx.offline_before.lock() else {
+        return;
+    };
+    for action in pins(local, &now, &before) {
+        let result = match &action {
+            PinAction::SetOffline(path, offline) => ctx
+                .runtime
+                .block_on(ctx.fs.keep_offline(path, *offline))
+                .map(|()| {
+                    if *offline {
+                        now.insert(path.clone());
+                    } else {
+                        now.remove(path);
+                    }
+                })
+                .map_err(|e| e.to_string()),
+            PinAction::PinLocal(path, pinned) => {
+                set_pin(&ctx.root, path, *pinned).map_err(|e| e.to_string())
+            }
+        };
+        match result {
+            Ok(()) => tracing::info!(?action, "offline choice synchronised"),
+            Err(e) => tracing::warn!(?action, error = %e, "offline choice not synchronised"),
+        }
+    }
+    *before = now;
 }
 
 /// String SID of the user running this process.
@@ -727,6 +797,7 @@ pub fn mount<T: Tree + 'static>(
 
     let context = Box::leak(Box::new(Context {
         fs,
+        offline_before: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         runtime,
         root: root.to_owned(),
     }));

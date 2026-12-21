@@ -882,3 +882,57 @@ async fn adding_a_disk_grows_the_space_given() {
     assert_eq!(status["disks"].as_array().map(Vec::len), Some(1));
     assert_eq!(status["registry"]["nodes"][0]["capacity_bytes"], 1u64 << 30);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_app_can_change_settings_and_be_asked_for_a_page() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let d = daemon(dir.path()).await;
+    ok(
+        &d,
+        Request::Create {
+            registry: "famille".into(),
+            user: "Alice".into(),
+            device: "NAS".into(),
+        },
+    )
+    .await;
+
+    // Strengthening a setting applies at once; unknown names are refused.
+    let mut changes = serde_json::Map::new();
+    changes.insert("retention_min_days".into(), serde_json::json!(14));
+    ok(&d, Request::UpdateParams { changes }).await;
+    let status = ok(&d, Request::Status).await;
+    assert_eq!(status["registry"]["params"]["retention_min_days"], 14);
+    let mut bogus = serde_json::Map::new();
+    bogus.insert("nope".into(), serde_json::json!(1));
+    assert!(
+        d.request(Request::UpdateParams { changes: bogus })
+            .await
+            .is_err()
+    );
+
+    // Explorer or Finder asks the app for a page; it is handed over once.
+    ok(
+        &d,
+        Request::OpenUi {
+            page: "share".into(),
+            path: Some("/Photos".into()),
+        },
+    )
+    .await;
+    let pages = ok(&d, Request::TakeUiRequests).await;
+    assert_eq!(
+        pages,
+        serde_json::json!([{ "page": "share", "path": "/Photos" }])
+    );
+    assert_eq!(ok(&d, Request::TakeUiRequests).await, serde_json::json!([]));
+
+    // The status names this device and user.
+    let me = status["user"].as_str().expect("user");
+    let members = status["registry"]["members"].as_array().expect("members");
+    assert!(
+        members
+            .iter()
+            .any(|m| m["user"] == me && m["me"] == true && m["admin"] == true)
+    );
+}

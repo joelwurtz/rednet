@@ -150,6 +150,27 @@ pub enum Request {
         /// New settings.
         params: Params,
     },
+    /// Takes back a quota delegation.
+    RevokeDelegation {
+        /// The `Delegate` operation (hex).
+        delegation: String,
+    },
+    /// Changes one or more registry settings (admins); unnamed ones are
+    /// kept. Weakening changes wait for the opposition delay.
+    UpdateParams {
+        /// Settings to change, by name (as in `status`, registry.params).
+        changes: serde_json::Map<String, Value>,
+    },
+    /// Asks the desktop app to show a page (from Explorer or Finder).
+    OpenUi {
+        /// Page, e.g. "share", "versions", "history".
+        page: String,
+        /// Tree path it is about.
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Takes the pages asked with `OpenUi` since the last call.
+    TakeUiRequests,
     /// Gives an extra disk (directory) to the registry: the space this
     /// node gives grows by `capacity_bytes`.
     AddDisk {
@@ -514,6 +535,7 @@ impl Daemon {
             limits: rednet_net::Limits::default(),
             relays: registry_relays,
             last_refresh: now_ms(),
+            ui_requests: Vec::new(),
         };
         actor.peers.insert(node_id, address.clone());
         actor.refresh();
@@ -704,6 +726,8 @@ struct Actor {
     relays: Vec<String>,
     /// Last time the registry state was pushed into the node.
     last_refresh: u64,
+    /// Pages asked for the desktop app (`OpenUi`).
+    ui_requests: Vec<Value>,
     node: Node<Disks>,
     log: OpLog,
     persisted: BTreeSet<OpHash>,
@@ -1922,6 +1946,27 @@ impl Actor {
                 user: UserId(hex32(&user)?),
             }),
             Request::SetParams { params } => self.simple(Body::SetParams(params)),
+            Request::RevokeDelegation { delegation } => self.simple(Body::RevokeDelegation {
+                delegation: OpHash(hex32(&delegation)?),
+            }),
+            Request::UpdateParams { changes } => {
+                let state = self.state().ok_or_else(|| anyhow!("not in a registry"))?;
+                let mut params = serde_json::to_value(&state.params)?;
+                for (name, value) in changes {
+                    let Some(slot) = params.get_mut(&name).filter(|_| name != "relays") else {
+                        bail!("unknown registry setting {name}");
+                    };
+                    *slot = value;
+                }
+                let params: Params = serde_json::from_value(params)
+                    .map_err(|e| anyhow!("invalid registry settings: {e}"))?;
+                self.simple(Body::SetParams(params))
+            }
+            Request::OpenUi { page, path } => {
+                self.ui_requests.push(json!({ "page": page, "path": path }));
+                Ok(Value::Null)
+            }
+            Request::TakeUiRequests => Ok(Value::Array(std::mem::take(&mut self.ui_requests))),
             Request::AnnounceAbsence { from, until } => {
                 let device = self.device().id();
                 self.simple(Body::AnnounceAbsence {
@@ -2213,6 +2258,17 @@ impl Actor {
             "hosted_objects": self.node.hosted().len(),
             "own_objects": self.node.catalog().len(),
             "stored_bytes": self.node.store().used_bytes(),
+            "offline": self.settings.offline,
+            "device": hex::encode(self.device().id().0),
+            "user": self.user().map(|u| hex::encode(u.0)),
+            "settings": {
+                "cache_bytes": self.settings.cache_bytes,
+                "up_bytes_per_sec": self.settings.up_bytes_per_sec,
+                "down_bytes_per_sec": self.settings.down_bytes_per_sec,
+                "unlimited_from": self.settings.unlimited_from,
+                "unlimited_to": self.settings.unlimited_to,
+                "main_disk_bytes": self.settings.main_disk_bytes,
+            },
             "disks": self.node.store().disks().iter().enumerate().map(|(i, d)| json!({
                 "path": d.path.display().to_string(),
                 "capacity_bytes": (i > 0 || self.settings.main_disk_bytes.is_some()).then_some(d.capacity_bytes),
@@ -2234,6 +2290,13 @@ impl Actor {
                     "role": format!("{:?}", m.role),
                     "status": format!("{:?}", m.status),
                     "devices": m.devices.values().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                    "device_list": m.devices.values().map(|c| json!({
+                        "id": hex::encode(c.device.0),
+                        "name": c.name,
+                        "this": c.device == self.device().id(),
+                    })).collect::<Vec<_>>(),
+                    "me": Some(*user) == self.user(),
+                    "admin": state.is_admin(*user),
                     // Admins compare this code with the one on the newcomer's screen.
                     "verification_code": (m.status == Status::Pending)
                         .then(|| m.invite.map(|i| format!("{:06}", verification_code(i, *user))))
@@ -2300,6 +2363,27 @@ impl Actor {
             "pending": pending,
             "single_admin_warning": state.has_single_admin(),
             "relays": state.params.relays,
+            "params": {
+                "tolerated_loss_percent": state.params.tolerated_loss_percent,
+                "min_tolerated_losses": state.params.min_tolerated_losses,
+                "retention_min_days": state.params.retention_min_days,
+                "retention_default_days": state.params.retention_default_days,
+                "reliable_uptime_percent": state.params.reliable_uptime_percent,
+                "public_space_max_bytes": state.params.public_space_max_bytes,
+                "audits_per_day": state.params.audits_per_day,
+                "opposition_delay_hours": state.params.opposition_delay_hours,
+                "notice_days": state.params.notice_days,
+                "dead_after_days": state.params.dead_after_days,
+                "keep_departed_days": state.params.keep_departed_days,
+            },
+            "delegations": state.delegations.iter().map(|(op, d)| json!({
+                "op": hex::encode(op.0),
+                "from": hex::encode(d.from.0),
+                "from_name": state.members.get(&d.from).map(|m| m.profile.name.clone()),
+                "to": hex::encode(d.to.0),
+                "to_name": state.members.get(&d.to).map(|m| m.profile.name.clone()),
+                "bytes": d.bytes,
+            })).collect::<Vec<_>>(),
             "tolerated_absences": state.tolerated_absences(),
             "absences": state.absences.iter().filter(|(_, a)| now_ms() < a.until).map(|(op, a)| json!({
                 "op": hex::encode(op.0),

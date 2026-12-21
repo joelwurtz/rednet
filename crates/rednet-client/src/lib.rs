@@ -160,6 +160,29 @@ fn stat_of(value: &Value) -> Stat {
 }
 
 impl Tree for Client {
+    async fn offline_paths(&self) -> Result<Vec<String>, FsError> {
+        let status = self
+            .request(json!({ "cmd": "status" }))
+            .await
+            .map_err(fs_error)?;
+        Ok(status["offline"]
+            .as_array()
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(|p| p.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    async fn keep_offline(&self, path: &str, offline: bool) -> Result<(), FsError> {
+        self.request(json!({ "cmd": "offline", "path": path, "enabled": offline }))
+            .await
+            .map(|_| ())
+            .map_err(fs_error)
+    }
+
     async fn stat(&self, path: &str) -> Result<Stat, FsError> {
         self.request(json!({ "cmd": "stat", "path": path }))
             .await
