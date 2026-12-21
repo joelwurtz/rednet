@@ -101,6 +101,7 @@ mod file_provider {
     #![allow(unsafe_code)]
 
     use block2::RcBlock;
+    use objc2::AllocAnyThread;
     use objc2_file_provider::{NSFileProviderDomain, NSFileProviderManager};
     use objc2_foundation::{NSError, NSString};
 

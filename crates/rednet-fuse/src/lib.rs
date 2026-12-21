@@ -279,6 +279,16 @@ impl<B: Backend + 'static> FuseFs<B> {
         self.block(self.fs.read(path))
     }
 
+    /// Waits (at most a minute) until `path` has no upload in progress.
+    fn wait_uploaded(&self, path: &str) {
+        for _ in 0..3000 {
+            if !self.uploading.lock().is_ok_and(|u| u.contains_key(path)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn new_handle(&self, path: String, buffer: Option<Vec<u8>>, dirty: bool) -> u64 {
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut open) = self.open.lock() {
@@ -391,7 +401,9 @@ impl<B: Backend + 'static> Filesystem for FuseFs<B> {
         let Some(parent) = self.path(parent) else {
             return reply.error(Errno::ENOENT);
         };
-        match self.block(self.fs.remove(&join(&parent, name))) {
+        let path = join(&parent, name);
+        self.wait_uploaded(&path);
+        match self.block(self.fs.remove(&path)) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(errno(&e)),
         }
@@ -416,6 +428,9 @@ impl<B: Backend + 'static> Filesystem for FuseFs<B> {
             return reply.error(Errno::ENOENT);
         };
         let (from, to) = (join(&from, name), join(&to, newname));
+        // A file just written may still be uploading: rename it once it is
+        // in the tree.
+        self.wait_uploaded(&from);
         match self.block(self.fs.rename(&from, &to)) {
             Ok(()) => {
                 if let Ok(mut inodes) = self.inodes.lock() {

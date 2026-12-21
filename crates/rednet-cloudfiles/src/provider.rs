@@ -237,7 +237,8 @@ unsafe extern "system" fn on_rename<T: Tree + 'static>(
     let target = unsafe { target.to_string() }.unwrap_or_default();
     let status = match (relative_path_of(ctx, info), tree_path(&ctx.root, &target)) {
         (Some(from), Some(to)) => match ctx.runtime.block_on(ctx.fs.rename(&from, &to)) {
-            Ok(()) => STATUS_SUCCESS,
+            // Not uploaded yet: the next pass uploads it under its new name.
+            Ok(()) | Err(rednet_fs::FsError::NotFound) => STATUS_SUCCESS,
             Err(_) => STATUS_UNSUCCESSFUL,
         },
         // Moved out of the sync root: treat as a deletion.
