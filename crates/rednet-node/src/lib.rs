@@ -585,17 +585,29 @@ impl<S: Store> Node<S> {
     /// Tells the holders of an owned object that it is no longer needed.
     /// They delete it once the registry's minimum retention has elapsed.
     pub fn release(&mut self, object: Digest) {
+        self.release_with(object, None);
+    }
+
+    /// Like [`Self::release`], with the owner's master-key signature to
+    /// delete before the minimum retention (`rednet_core::purge`).
+    pub fn release_with(&mut self, object: Digest, early: Option<Vec<u8>>) {
         let Some(located) = self.catalog.remove(&object) else {
             return;
         };
         let holders: BTreeSet<NodeId> = located.placement.holders.iter().copied().collect();
         for holder in holders {
-            self.send(holder, Message::Release { object });
+            self.send(
+                holder,
+                Message::Release {
+                    object,
+                    early: early.clone(),
+                },
+            );
         }
         self.flush();
     }
 
-    fn on_release(&mut self, from: NodeId, object: Digest) {
+    fn on_release(&mut self, from: NodeId, object: Digest, early: Option<&[u8]>) {
         let Some(located) = self.objects.get(&object) else {
             return;
         };
@@ -609,7 +621,10 @@ impl<S: Store> Node<S> {
             return; // only the owner's devices may release
         }
         let stored_at = self.committed_at.get(&object).copied().unwrap_or(self.now);
-        if self.now.saturating_sub(stored_at) < self.config.retention_min {
+        let purge_proven = early.is_some_and(|proof| {
+            rednet_core::purge::verify(&owner_quota.0, self.config.registry, object, proof)
+        });
+        if self.now.saturating_sub(stored_at) < self.config.retention_min && !purge_proven {
             return; // too early: versions are protected (ransomware)
         }
         for key in self.store.keys().unwrap_or_default() {
@@ -1169,7 +1184,7 @@ impl<S: Store> Node<S> {
             Message::RecordsReply { request, records } => {
                 self.on_record_answer(request, Some(records))
             }
-            Message::Release { object } => self.on_release(from, object),
+            Message::Release { object, early } => self.on_release(from, object, early.as_deref()),
             Message::ChallengeReply { request, proof } => {
                 self.on_challenge_reply(request, proof.as_deref())
             }
@@ -1789,8 +1804,88 @@ impl<S: Store> Node<S> {
         }
     }
 
+    /// Whether `node` is still a reliable registry member (not leaving, not
+    /// retired). Fragments on other nodes migrate while they are reachable.
+    fn is_storage_member(&self, node: NodeId) -> bool {
+        self.members.is_empty() || self.members.get(&node).is_some_and(|m| m.reliable)
+    }
+
+    /// When this node holds more than its capacity (it was reduced), its
+    /// fragments are handed to repair, one object per scan, until it fits.
+    /// Whether enough nodes have room for the fragments of `located`
+    /// re-encoded with `scheme` (no point starting a re-encoding otherwise).
+    fn can_host(&self, located: &Located, scheme: Scheme) -> bool {
+        let (data, total) = match scheme {
+            Scheme::ErasureCoding { data, total } => (u64::from(data), usize::from(total)),
+            Scheme::Replication { copies } => (1, usize::from(copies)),
+        };
+        // Sealed size ≈ fragment length × current data fragments.
+        let sealed = located.manifest.fragment_len() * Self::data_count(&located.manifest) as u64;
+        let fragment_len = sealed.div_ceil(data.max(1));
+        self.placement_candidates()
+            .iter()
+            .filter(|c| c.free_bytes >= fragment_len)
+            .count()
+            >= total
+    }
+
+    fn shed_excess(&mut self) {
+        if self.store.used_bytes() <= self.config.capacity_bytes
+            || self.repairs.len() >= self.config.max_concurrent_repairs
+        {
+            return;
+        }
+        let me = self.id;
+        let candidate = self
+            .objects
+            .values()
+            .find(|l| {
+                !self.repairs.contains_key(&l.placement.object) && l.placement.holders.contains(&me)
+            })
+            .cloned();
+        let Some(located) = candidate else { return };
+        let lost: BTreeSet<u16> = located.placement.indices_of(me).collect();
+        // This node still holds its fragments and provides them to the
+        // repair; the new placement leaves it out (it has no free space).
+        let good: Vec<(u16, NodeId)> = located
+            .placement
+            .holders
+            .iter()
+            .zip(0u16..)
+            .filter(|(h, _)| **h != me && self.is_alive(**h))
+            .map(|(h, i)| (i, *h))
+            .collect();
+        let fragment_len = located.manifest.fragment_len();
+        let spare = self
+            .placement_candidates()
+            .iter()
+            .any(|c| c.free_bytes >= fragment_len && !located.placement.holders.contains(&c.node));
+        let kind = if spare {
+            RepairKind::Rebuild { lost }
+        } else {
+            // Every node already holds this object: spread it over one node less.
+            let others = u16::try_from(
+                located
+                    .placement
+                    .holders
+                    .iter()
+                    .filter(|h| **h != me)
+                    .count(),
+            )
+            .unwrap_or(0);
+            match self.config.policy.plan(others) {
+                Ok(plan) if plan.scheme() != located.manifest.scheme() => RepairKind::Reencode {
+                    scheme: plan.scheme(),
+                },
+                _ => return,
+            }
+        };
+        self.start_repair(located, kind, &good);
+    }
+
     fn scan(&mut self) {
         self.sync_records();
+        self.shed_excess();
         let target = self.plan().ok().map(|p| p.scheme());
         let objects: Vec<Located> = self.objects.values().cloned().collect();
         for located in objects {
@@ -1822,6 +1917,7 @@ impl<S: Store> Node<S> {
             for (holder, index) in located.placement.holders.iter().zip(0u16..) {
                 if self.is_dead(*holder)
                     || self.is_suspect(*holder)
+                    || !self.is_storage_member(*holder)
                     || self.missing.contains(&(object, index))
                 {
                     lost.insert(index);
@@ -1849,7 +1945,9 @@ impl<S: Store> Node<S> {
                 continue;
             }
             let kind = match target {
-                Some(scheme) if scheme != located.manifest.scheme() => {
+                Some(scheme)
+                    if scheme != located.manifest.scheme() && self.can_host(&located, scheme) =>
+                {
                     RepairKind::Reencode { scheme }
                 }
                 _ if !lost.is_empty() => RepairKind::Rebuild { lost },

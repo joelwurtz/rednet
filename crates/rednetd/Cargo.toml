@@ -10,7 +10,9 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
+chrono.workspace = true
 clap.workspace = true
+crypto_box.workspace = true
 hex.workspace = true
 postcard.workspace = true
 rednet-core = { path = "../rednet-core" }

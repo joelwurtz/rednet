@@ -74,6 +74,8 @@ pub struct Member {
     pub status: Status,
     /// Certified, non-revoked devices.
     pub devices: BTreeMap<DeviceId, DeviceCert>,
+    /// Invitation used to join (to show the verification code to admins).
+    pub invite: Option<[u8; 32]>,
 }
 
 /// A registered storage node.
@@ -431,6 +433,7 @@ fn fold_once(
                     role: Role::Admin,
                     status: Status::Active,
                     devices: BTreeMap::from([(device.device, device.clone())]),
+                    invite: None,
                 },
             )]),
             nodes: BTreeMap::new(),
@@ -880,6 +883,7 @@ impl Folder<'_> {
                     Status::Active
                 },
                 devices: BTreeMap::from([(device.device, device.clone())]),
+                invite: Some(invite),
             },
         );
         self.state.audit.push(AuditEntry {

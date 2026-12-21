@@ -208,5 +208,8 @@ pub enum Message {
     Release {
         /// Object.
         object: Digest,
+        /// Owner's master-key signature allowing deletion before the
+        /// minimum retention (see `rednet_core::purge`).
+        early: Option<Vec<u8>>,
     },
 }

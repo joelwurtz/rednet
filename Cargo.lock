@@ -2880,7 +2880,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "chrono",
  "clap",
+ "crypto_box",
  "hex",
  "postcard",
  "rednet-cloudfiles",

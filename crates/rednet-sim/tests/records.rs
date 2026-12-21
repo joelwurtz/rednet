@@ -104,3 +104,30 @@ fn only_the_owner_can_release_an_object() {
 
     assert!(sim.readable(object));
 }
+
+#[test]
+fn the_master_key_allows_deleting_before_the_retention() {
+    let (mut sim, nodes) = registry(26, 6);
+    let master = [0x33; 32];
+    let owner = rednet_core::purge::public_of(&master);
+    sim.set_owner(nodes[0], owner);
+    let object = sim.put(nodes[0], &[9; 5000]);
+
+    // A proof signed by another key is ignored.
+    sim.release_early(
+        nodes[0],
+        object,
+        rednet_core::purge::sign(&[0x44; 32], rednet_sim::REGISTRY, object),
+    );
+    sim.run_for(5_000);
+    assert!(sim.readable(object));
+
+    sim.remember_again(nodes[0], object);
+    sim.release_early(
+        nodes[0],
+        object,
+        rednet_core::purge::sign(&master, rednet_sim::REGISTRY, object),
+    );
+    sim.run_for(5_000);
+    assert!(!sim.readable(object), "early purge refused");
+}

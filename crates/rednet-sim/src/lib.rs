@@ -96,6 +96,7 @@ struct SimNode {
     node: Node<SimStore>,
     member: Member,
     up: bool,
+    quota: QuotaId,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -207,6 +208,7 @@ impl Sim {
                 node,
                 member,
                 up: true,
+                quota: QuotaId(*id.as_bytes()),
             },
         );
         self.broadcast_members();
@@ -242,11 +244,8 @@ impl Sim {
     fn broadcast_members(&mut self) {
         let members: Vec<Member> = self.nodes.values().map(|n| n.member.clone()).collect();
         // Each simulated node is its own user.
-        let devices: BTreeMap<NodeId, QuotaId> = self
-            .nodes
-            .keys()
-            .map(|n| (*n, QuotaId(*n.as_bytes())))
-            .collect();
+        let devices: BTreeMap<NodeId, QuotaId> =
+            self.nodes.iter().map(|(n, s)| (*n, s.quota)).collect();
         for sim_node in self.nodes.values_mut() {
             sim_node.node.set_members(members.clone());
             sim_node.node.set_device_quotas(devices.clone());
@@ -303,6 +302,21 @@ impl Sim {
                 n.release(object);
             });
         }
+    }
+
+    /// Makes `node`'s user the owner of the master key whose public half is
+    /// `owner` (quota identifiers are user identifiers).
+    pub fn set_owner(&mut self, node: NodeId, owner: [u8; 32]) {
+        if let Some(n) = self.nodes.get_mut(&node) {
+            n.quota = QuotaId(owner);
+            n.node.config_mut().quota = QuotaId(owner);
+        }
+        self.broadcast_members();
+    }
+
+    /// Releases an owned object with a master-key proof for early deletion.
+    pub fn release_early(&mut self, client: NodeId, object: Digest, proof: Vec<u8>) {
+        self.with_node(client, |n| n.release_with(object, Some(proof)));
     }
 
     /// Asks `client`'s holders to delete an object it owns.
@@ -424,6 +438,24 @@ impl Sim {
             }
         }
         result.flatten()
+    }
+
+    /// Marks a node as (no longer) a storage node: a leaving member or a
+    /// retired node. Its fragments migrate while it is still reachable.
+    pub fn set_reliable(&mut self, node: NodeId, reliable: bool) {
+        if let Some(n) = self.nodes.get_mut(&node) {
+            n.member.reliable = reliable;
+        }
+        self.broadcast_members();
+    }
+
+    /// Changes the space a node gives to the registry.
+    pub fn set_capacity(&mut self, node: NodeId, bytes: u64) {
+        if let Some(n) = self.nodes.get_mut(&node) {
+            n.node.config_mut().capacity_bytes = bytes;
+            n.node.announce();
+        }
+        self.collect(node);
     }
 
     /// Stops a node: it neither sends nor receives until restarted.

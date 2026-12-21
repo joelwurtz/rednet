@@ -87,6 +87,7 @@ enum Wire {
     },
     Release {
         object: [u8; 32],
+        early: Option<Vec<u8>>,
     },
 }
 
@@ -245,8 +246,9 @@ pub fn encode_message(message: &Message) -> Vec<u8> {
             request: *request,
             records: records.iter().map(Record::to_bytes).collect(),
         },
-        Message::Release { object } => Wire::Release {
+        Message::Release { object, early } => Wire::Release {
             object: *object.as_bytes(),
+            early: early.clone(),
         },
     };
     framed(&wire)
@@ -339,8 +341,9 @@ pub fn decode_message(bytes: &[u8]) -> Result<Message, CodecError> {
                 .map(|r| Record::from_bytes(r).map_err(|_| CodecError::Malformed))
                 .collect::<Result<_, _>>()?,
         },
-        Wire::Release { object } => Message::Release {
+        Wire::Release { object, early } => Message::Release {
             object: Digest::from_bytes(object),
+            early,
         },
     })
 }

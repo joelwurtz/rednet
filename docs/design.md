@@ -41,7 +41,7 @@ Pour l'utilisateur, rednet ressemble à Google Drive : un disque virtuel natif, 
 
 - **Clé maître utilisateur** (ed25519 + dérivation de clés de chiffrement) : l'identité. Conservée hors ligne idéalement.
 - **Clés d'appareil** : signées par la clé maître, utilisées au quotidien, révocables individuellement (appareil volé ≠ compte perdu).
-- **Récupération** :
+- **Récupération** (`rednet recovery`, `rednet recovery-share`, `rednet recover`) :
   - phrase mnémonique de **24 mots** ;
   - **récupération sociale** optionnelle (activée par défaut, désactivable) : partage de Shamir de la clé maître entre membres choisis (ex. 3 parmi 5).
 - Certaines opérations exigent la clé maître : purge anticipée de la rétention, ajout/révocation d'appareil.
@@ -88,7 +88,7 @@ Le registre est l'état partagé du groupe :
 
 | Cas | Fragments hébergés par le membre | Données propres du membre |
 |---|---|---|
-| **Départ annoncé** | Migrés ailleurs pendant un préavis | Accessibles pendant le préavis, puis supprimées |
+| **Départ annoncé** | Migrés ailleurs pendant un préavis (ses nœuds cessent d'être fiables dès l'annonce) | Accessibles pendant le préavis, puis supprimées |
 | **Disparition** (injoignable) | Reconstruits ailleurs après **7 jours** | Conservées **90 jours** (quota de solidarité), puis purge décidée par un admin |
 | **Exclusion** | Comme la disparition, immédiatement | Comme la disparition |
 
@@ -111,7 +111,8 @@ Chaque nœud déclare un **domaine de panne** (ex. `maison-dupont`). Le placemen
 
 - **Espace réservé fixe** (ex. 500 Go), jamais dépassé.
 - **Limite de bande passante** montante/descendante, avec plages horaires.
-- **Réduction** de l'espace fourni : migration progressive des fragments en trop ; refusée si l'usage actuel du membre dépasse le nouveau quota.
+- **Réduction** de l'espace fourni : migration progressive des fragments en trop ; refusée si l'usage actuel du membre dépasse le nouveau quota. Mise en œuvre : le nœud qui déborde pilote lui-même la réparation de ses fragments (un objet par passage) ; s'il n'existe aucun nœud libre (chaque objet occupe déjà tous les nœuds), l'objet est réencodé sur un nœud de moins. Un réencodage vers davantage de nœuds n'est lancé que si assez de nœuds ont la place de recevoir les fragments, ce qui évite les allers-retours.
+- Les limites de bande passante sont un seau à jetons dans le transport (envoi et réception), réglées par appareil (`rednet bandwidth`), avec une plage horaire locale sans limite.
 
 ## 6. Stockage
 
@@ -211,7 +212,8 @@ Chaque structure (fragment, manifeste, opération de registre, capability, reçu
 - Le registre fixe une **rétention minimale** (ex. 7 jours, protection rançongiciel) et une **valeur par défaut** (ex. 30 jours).
 - Chaque utilisateur peut monter au-dessus du défaut ou redescendre jusqu'au minimum.
 - Les versions **comptent dans le quota du propriétaire**. Quota plein : suppression des plus anciennes versions au-delà du minimum.
-- **Purge anticipée** : uniquement avec la clé maître.
+- **Purge anticipée** : uniquement avec la clé maître. Les demandes de suppression portent alors une signature de la clé maître (dont la moitié publique est l'identifiant du quota) ; la phrase de 24 mots n'est gardée en mémoire que le temps de la purge (`rednet purge-versions`).
+- La rétention choisie par l'utilisateur est enregistrée dans son arborescence (`/.rednet/settings`), commune à tous ses appareils (`rednet retention <jours>`).
 - Les hébergeurs refusent toute suppression ne venant pas d'un appareil du propriétaire (authentifié par le transport) ou ne respectant pas la rétention minimale, comptée depuis le commit de l'objet sur l'hébergeur.
 - Le **ramasse-miettes** (périodique, côté propriétaire) compacte les dossiers (versions remplacées plus anciennes que la rétention), puis libère les blocs que plus aucune opération ne référence — un bloc partagé par déduplication reste tant qu'un fichier l'utilise.
 

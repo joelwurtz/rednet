@@ -281,6 +281,42 @@ pub enum Request {
         /// Path.
         path: String,
     },
+    /// Limits the bandwidth used by this node (kB/s; none: unlimited),
+    /// optionally lifted between two local hours (e.g. at night).
+    Bandwidth {
+        /// Upload limit.
+        up_kbps: Option<u64>,
+        /// Download limit.
+        down_kbps: Option<u64>,
+        /// Hour (0-23) from which limits are lifted.
+        unlimited_from: Option<u8>,
+        /// Hour (0-23) at which limits apply again.
+        unlimited_to: Option<u8>,
+    },
+    /// Sets how long your old versions are kept (days, at least the
+    /// registry's minimum).
+    Retention {
+        /// Days.
+        days: u32,
+    },
+    /// Deletes your old versions now, before the retention (needs the
+    /// 24-word phrase).
+    PurgeVersions {
+        /// The user's 24-word phrase.
+        mnemonic: String,
+    },
+    /// Opens the recovery share you keep for a member, to hand it to them.
+    RecoveryShare {
+        /// Member (hex user id) who lost their phrase.
+        user: String,
+    },
+    /// Rebuilds a lost 24-word phrase from shares handed by members.
+    Recover {
+        /// Shares needed.
+        threshold: u8,
+        /// Shares (hex), as given by `RecoveryShare`.
+        shares: Vec<String>,
+    },
     /// Stores a file of at most 64 MiB as one object; returns its reference.
     PutFile {
         /// File to read.
@@ -340,9 +376,19 @@ impl Daemon {
     pub async fn start(config: DaemonConfig) -> anyhow::Result<Self> {
         fs::create_dir_all(&config.dir).context("cannot create data directory")?;
         let identity = load_identity(&config.dir)?;
+        // The registry may name its own relays (`docs/design.md` §11).
+        let registry_relays = load_log(&config.dir)?
+            .state(now_ms())
+            .ok()
+            .map(|s| s.params.relays)
+            .unwrap_or_default();
+        let relays = match &config.relays {
+            Relays::Public if !registry_relays.is_empty() => Relays::Custom(registry_relays),
+            other => other.clone(),
+        };
         let (transport, incoming) = Transport::bind(TransportConfig {
             secret: identity.device,
-            relays: config.relays.clone(),
+            relays,
             bind: config.bind,
         })
         .await?;
@@ -395,6 +441,9 @@ impl Daemon {
             last_gc: now_ms(),
             grants: BTreeMap::new(),
             mails_seen: 0,
+            settings: load_settings(&config.dir),
+            purge_master: None,
+            limits: rednet_net::Limits::default(),
         };
         actor.peers.insert(node_id, address.clone());
         actor.refresh();
@@ -493,6 +542,49 @@ fn hex32(s: &str) -> anyhow::Result<[u8; 32]> {
         .map_err(|_| anyhow!("expected 32 bytes of hex"))
 }
 
+/// Settings of this device (not shared with the user's other devices).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct LocalSettings {
+    cache_bytes: Option<u64>,
+    offline: Vec<String>,
+    up_bytes_per_sec: Option<u64>,
+    down_bytes_per_sec: Option<u64>,
+    unlimited_from: Option<u8>,
+    unlimited_to: Option<u8>,
+}
+
+fn load_settings(dir: &Path) -> LocalSettings {
+    fs::read(dir.join("settings.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(dir: &Path, settings: &LocalSettings) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
+        let _ = fs::write(dir.join("settings.json"), bytes);
+    }
+}
+
+impl LocalSettings {
+    /// Limits in force at local hour `hour`.
+    fn limits_at(&self, hour: u8) -> rednet_net::Limits {
+        let free = match (self.unlimited_from, self.unlimited_to) {
+            (Some(from), Some(to)) if from <= to => hour >= from && hour < to,
+            (Some(from), Some(to)) => hour >= from || hour < to, // across midnight
+            _ => false,
+        };
+        if free {
+            rednet_net::Limits::default()
+        } else {
+            rednet_net::Limits {
+                up: self.up_bytes_per_sec,
+                down: self.down_bytes_per_sec,
+            }
+        }
+    }
+}
+
 /// Name of the grant carrying the registry's public space.
 const PUBLIC_GRANT: &str = "\u{0}public";
 
@@ -554,6 +646,10 @@ struct Actor {
     grants: BTreeMap<[u8; 16], Grant>,
     /// Registry messages already examined.
     mails_seen: usize,
+    settings: LocalSettings,
+    /// Master secret held during an early purge only.
+    purge_master: Option<MasterSecret>,
+    limits: rednet_net::Limits,
 }
 
 impl Actor {
@@ -619,7 +715,8 @@ impl Actor {
                         || format!("device-{}", hex::encode(device.0)),
                         |n| n.domain.clone(),
                     )),
-                    reliable: storage.is_some(),
+                    // A leaving member's nodes stop storing: their fragments migrate.
+                    reliable: storage.is_some() && member.status == Status::Active,
                 });
             }
         }
@@ -670,7 +767,9 @@ impl Actor {
             self.node.announce();
         }
         for (user, member) in &state.members {
-            if member.status == Status::Purged {
+            // Data of purged members, and of members whose announced
+            // departure is over, is deleted (`docs/design.md` §4.5).
+            if matches!(member.status, Status::Purged | Status::Left { .. }) {
                 self.node.purge_quota(QuotaId(user.0));
             }
         }
@@ -791,14 +890,42 @@ impl Actor {
     fn on_tick(&mut self) {
         let now = now_ms();
         self.node.tick(now);
+        use chrono::Timelike;
+        let hour = u8::try_from(chrono::Local::now().hour()).unwrap_or(0);
+        let limits = self.settings.limits_at(hour);
+        if limits != self.limits {
+            self.limits = limits;
+            self.transport.set_limits(limits);
+        }
         // Hourly: drop versions past the retention and release their chunks.
         if now.saturating_sub(self.last_gc) >= 3_600_000
             && let (Some(fs), Some(state)) = (self.fs.clone(), self.state())
         {
             self.last_gc = now;
-            let retention = u64::from(state.params.retention_default_days) * DAY;
             let (internal, me) = (self.internal.clone(), self.my_name());
+            let (min_days, default_days) = (
+                state.params.retention_min_days,
+                state.params.retention_default_days,
+            );
+            // When the quota is nearly used up, keep only the minimum (§7.2).
+            let tight = self.user().is_some_and(|u| {
+                let usable = self.node.plan().map_or(0, |p| p.usable_percent());
+                let quota = state.quota(u, usable, |_| true);
+                quota > 0 && self.node.usage(QuotaId(u.0)) >= quota / 100 * 95
+            });
             tokio::spawn(async move {
+                let chosen = fs
+                    .settings()
+                    .await
+                    .ok()
+                    .and_then(|s| s.retention_days)
+                    .unwrap_or(default_days);
+                let days = if tight {
+                    min_days
+                } else {
+                    chosen.max(min_days)
+                };
+                let retention = u64::from(days) * DAY;
                 if let Err(e) = fs.collect_garbage(retention).await {
                     tracing::warn!(error = %e, "garbage collection failed");
                 }
@@ -1093,8 +1220,18 @@ impl Actor {
             &self.dir.join("cache"),
             10 << 30,
         )?;
+        if let Some(bytes) = self.settings.cache_bytes {
+            fs.set_cache_size(bytes);
+        }
         let fs = Arc::new(fs);
         self.fs = Some(fs.clone());
+        // Files kept offline on this device stay pinned across restarts.
+        let (offline, pinned) = (self.settings.offline.clone(), fs.clone());
+        tokio::spawn(async move {
+            for path in offline {
+                let _ = pinned.set_offline(&path, true).await;
+            }
+        });
         Ok(fs)
     }
 
@@ -1185,7 +1322,23 @@ impl Actor {
                     self.node.get_records(id);
                 }
             }
-            Internal::Release { chunk } => self.node.release(Digest::from_bytes(chunk.object)),
+            Internal::Release { chunk } => {
+                let object = Digest::from_bytes(chunk.object);
+                let early = self
+                    .purge_master
+                    .as_ref()
+                    .zip(self.state())
+                    .map(|(master, state)| {
+                        master
+                            .sign(
+                                rednet_core::purge::context(),
+                                &rednet_core::purge::payload(state.id, object),
+                            )
+                            .0
+                    });
+                self.node.release_with(object, early);
+            }
+            Internal::EndPurge => self.purge_master = None,
             Internal::SendMail { sealed } => {
                 if let Err(e) = self.append(Body::Mail { sealed }) {
                     tracing::warn!(error = %e, "share message not published");
@@ -1205,6 +1358,65 @@ impl Actor {
         match request {
             Request::Mount { mountpoint } => {
                 let _ = reply.send(self.mount(fs, &mountpoint).map_err(|e| format!("{e:#}")));
+            }
+            Request::CacheSize { bytes } => {
+                self.settings.cache_bytes = Some(bytes);
+                save_settings(&self.dir, &self.settings);
+                fs.set_cache_size(bytes);
+                let _ = reply.send(Ok(Value::Null));
+            }
+            Request::Offline { path, enabled } => {
+                self.settings.offline.retain(|p| p != &path);
+                if enabled {
+                    self.settings.offline.push(path.clone());
+                }
+                save_settings(&self.dir, &self.settings);
+                tokio::spawn(async move {
+                    let result = fs.set_offline(&path, enabled).await.map(|()| Value::Null);
+                    let _ = reply.send(result.map_err(|e| e.to_string()));
+                });
+            }
+            Request::Retention { days } => {
+                let minimum = self.state().map_or(0, |s| s.params.retention_min_days);
+                if days < minimum {
+                    let _ = reply.send(Err(format!(
+                        "the registry keeps versions at least {minimum} days"
+                    )));
+                    return;
+                }
+                tokio::spawn(async move {
+                    let result = async {
+                        let mut settings = fs.settings().await?;
+                        settings.retention_days = Some(days);
+                        fs.set_settings(&settings).await
+                    }
+                    .await
+                    .map(|()| Value::Null);
+                    let _ = reply.send(result.map_err(|e| e.to_string()));
+                });
+            }
+            Request::PurgeVersions { mnemonic } => {
+                let master = match MasterSecret::from_mnemonic(&mnemonic) {
+                    Ok(m) if Some(m.user_id()) == self.user() => m,
+                    Ok(_) => {
+                        let _ = reply.send(Err("this phrase belongs to another user".to_owned()));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                self.purge_master = Some(master);
+                let internal = self.internal.clone();
+                tokio::spawn(async move {
+                    let result = fs
+                        .collect_garbage(0)
+                        .await
+                        .map(|released| json!({ "released_chunks": released }));
+                    let _ = internal.send(Internal::EndPurge).await;
+                    let _ = reply.send(result.map_err(|e| e.to_string()));
+                });
             }
             Request::Unmount => {
                 self.mounted = None;
@@ -1377,7 +1589,9 @@ impl Actor {
             | Request::Share { .. }
             | Request::Unshare { .. }
             | Request::Shares
-            | Request::History { .. }) => self.on_fs_request(request, reply),
+            | Request::History { .. }
+            | Request::Retention { .. }
+            | Request::PurgeVersions { .. }) => self.on_fs_request(request, reply),
             Request::PutFile { path } => {
                 if let Err(e) = self.put_file(&path, reply) {
                     tracing::debug!(error = %e, "put failed");
@@ -1585,11 +1799,14 @@ impl Actor {
             Request::RegisterNode {
                 domain,
                 capacity_bytes,
-            } => self.simple(Body::RegisterNode {
-                device: self.device().id(),
-                domain,
-                capacity_bytes,
-            }),
+            } => {
+                self.check_capacity_reduction(capacity_bytes)?;
+                self.simple(Body::RegisterNode {
+                    device: self.device().id(),
+                    domain,
+                    capacity_bytes,
+                })
+            }
             Request::RetireNode => self.simple(Body::RetireNode {
                 device: self.device().id(),
             }),
@@ -1622,6 +1839,50 @@ impl Actor {
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 let shares = split_for_recovery(&master, threshold, &profiles)?;
                 self.simple(Body::SetRecovery { threshold, shares })
+            }
+            Request::Bandwidth {
+                up_kbps,
+                down_kbps,
+                unlimited_from,
+                unlimited_to,
+            } => {
+                self.settings.up_bytes_per_sec = up_kbps.map(|k| k * 1000);
+                self.settings.down_bytes_per_sec = down_kbps.map(|k| k * 1000);
+                self.settings.unlimited_from = unlimited_from;
+                self.settings.unlimited_to = unlimited_to;
+                save_settings(&self.dir, &self.settings);
+                self.limits = rednet_net::Limits {
+                    up: Some(1),
+                    down: Some(1),
+                }; // force re-apply
+                Ok(Value::Null)
+            }
+            Request::RecoveryShare { user } => {
+                let state = self.state().ok_or_else(|| anyhow!("not in a registry"))?;
+                let me = self.user().ok_or_else(|| anyhow!("no identity"))?;
+                let escrow = state
+                    .recovery
+                    .get(&UserId(hex32(&user)?))
+                    .ok_or_else(|| anyhow!("this member has not set up social recovery"))?;
+                let share = escrow
+                    .shares
+                    .iter()
+                    .find(|s| s.holder == me)
+                    .ok_or_else(|| anyhow!("you do not keep a share for this member"))?;
+                let opened = crypto_box::SecretKey::from_bytes(self.identity.exchange)
+                    .unseal(&share.sealed)
+                    .map_err(|_| anyhow!("cannot open the share"))?;
+                Ok(json!({ "share": hex::encode(opened), "threshold": escrow.threshold }))
+            }
+            Request::Recover { threshold, shares } => {
+                let opened = shares
+                    .iter()
+                    .map(|s| hex::decode(s.trim()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let master = rednet_registry::identity::recover(threshold, &opened)?;
+                Ok(
+                    json!({ "mnemonic": master.mnemonic(), "user": hex::encode(master.user_id().0) }),
+                )
             }
             Request::Audit => {
                 let state = self.state().ok_or_else(|| anyhow!("not in a registry"))?;
@@ -1662,12 +1923,41 @@ impl Actor {
             | Request::Unshare { .. }
             | Request::Shares
             | Request::History { .. }
+            | Request::Retention { .. }
+            | Request::PurgeVersions { .. }
             | Request::PutFile { .. }
             | Request::GetFile { .. }
             | Request::Shutdown => {
                 bail!("handled by the event loop")
             }
         }
+    }
+
+    /// Refuses to shrink this node below what its owner already stores.
+    fn check_capacity_reduction(&self, capacity_bytes: u64) -> anyhow::Result<()> {
+        let (Some(state), Some(user)) = (self.state(), self.user()) else {
+            return Ok(());
+        };
+        let me = DeviceId(*self.node.id().as_bytes());
+        let Some(current) = state.nodes.get(&me) else {
+            return Ok(());
+        };
+        if capacity_bytes >= current.capacity_bytes {
+            return Ok(());
+        }
+        let usable = self.node.plan().map_or(0, |p| p.usable_percent());
+        let mut reduced = state.clone();
+        if let Some(node) = reduced.nodes.get_mut(&me) {
+            node.capacity_bytes = capacity_bytes;
+        }
+        let quota = reduced.quota(user, usable, |_| true);
+        let used = self.node.usage(QuotaId(user.0));
+        if used > quota {
+            bail!(
+                "you store {used} bytes; with this capacity your quota would only be {quota} bytes"
+            );
+        }
+        Ok(())
     }
 
     fn simple(&mut self, body: Body) -> anyhow::Result<Value> {
@@ -1697,6 +1987,10 @@ impl Actor {
                     "role": format!("{:?}", m.role),
                     "status": format!("{:?}", m.status),
                     "devices": m.devices.values().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                    // Admins compare this code with the one on the newcomer's screen.
+                    "verification_code": (m.status == Status::Pending)
+                        .then(|| m.invite.map(|i| format!("{:06}", verification_code(i, *user))))
+                        .flatten(),
                 })
             })
             .collect();
@@ -1745,5 +2039,30 @@ impl Actor {
         });
         status["quota"] = quota.unwrap_or(Value::Null);
         status
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bandwidth_limits_are_lifted_during_the_chosen_hours() {
+        let settings = LocalSettings {
+            up_bytes_per_sec: Some(100_000),
+            down_bytes_per_sec: None,
+            unlimited_from: Some(23),
+            unlimited_to: Some(7),
+            ..LocalSettings::default()
+        };
+        let limited = rednet_net::Limits {
+            up: Some(100_000),
+            down: None,
+        };
+
+        assert_eq!(settings.limits_at(12), limited);
+        assert_eq!(settings.limits_at(23), rednet_net::Limits::default());
+        assert_eq!(settings.limits_at(3), rednet_net::Limits::default());
+        assert_eq!(settings.limits_at(7), limited);
     }
 }

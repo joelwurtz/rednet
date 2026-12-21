@@ -52,6 +52,8 @@ pub enum Internal {
         /// Content sealed to its recipient.
         sealed: Vec<u8>,
     },
+    /// An early purge is over: forget the master key.
+    EndPurge,
 }
 
 /// [`Backend`] implemented by the daemon.

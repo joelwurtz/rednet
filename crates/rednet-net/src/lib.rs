@@ -58,6 +58,8 @@ pub enum Relays {
     Public,
     /// No relay: direct connections only (tests, local networks).
     Disabled,
+    /// The registry's own relays (URLs), e.g. on an admin's server.
+    Custom(Vec<String>),
 }
 
 /// Transport settings.
@@ -99,9 +101,57 @@ pub enum NetError {
     Address(String),
 }
 
+/// Token bucket limiting a direction to `rate` bytes per second.
+#[derive(Debug)]
+struct Bucket {
+    rate: Option<u64>,
+    tokens: f64,
+    last: tokio::time::Instant,
+}
+
+impl Bucket {
+    fn new() -> Self {
+        Self {
+            rate: None,
+            tokens: 0.0,
+            last: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Takes `n` bytes; returns how long to wait first (going into debt for
+    /// messages larger than one second of traffic).
+    #[allow(clippy::cast_precision_loss)]
+    fn take(&mut self, n: usize) -> std::time::Duration {
+        let Some(rate) = self.rate.filter(|r| *r > 0) else {
+            return std::time::Duration::ZERO;
+        };
+        let now = tokio::time::Instant::now();
+        let rate = rate as f64;
+        self.tokens = (self.tokens + now.duration_since(self.last).as_secs_f64() * rate).min(rate);
+        self.last = now;
+        self.tokens -= n as f64;
+        if self.tokens >= 0.0 {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_secs_f64(-self.tokens / rate)
+        }
+    }
+}
+
+/// Bandwidth limits, in bytes per second (`None`: unlimited).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// Sending.
+    pub up: Option<u64>,
+    /// Receiving.
+    pub down: Option<u64>,
+}
+
 /// Network transport of one node.
 #[derive(Clone)]
 pub struct Transport {
+    up: Arc<Mutex<Bucket>>,
+    down: Arc<Mutex<Bucket>>,
     endpoint: Endpoint,
     relays: Relays,
     incoming: mpsc::Sender<Incoming>,
@@ -132,10 +182,20 @@ impl Transport {
         config: TransportConfig,
     ) -> Result<(Self, mpsc::Receiver<Incoming>), NetError> {
         let lookup = MemoryLookup::new();
-        let builder = match config.relays {
+        let builder = match &config.relays {
             Relays::Public => Endpoint::builder(presets::N0),
             // Direct connections only: no relay, no public address lookup.
             Relays::Disabled => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled),
+            Relays::Custom(urls) => {
+                let map: iroh::RelayMap = urls
+                    .iter()
+                    .map(|u| {
+                        u.parse::<iroh::RelayUrl>()
+                            .map_err(|e| NetError::Bind(format!("relay {u}: {e}")))
+                    })
+                    .collect::<Result<_, _>>()?;
+                Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(map))
+            }
         };
         let mut builder = builder
             .secret_key(SecretKey::from_bytes(&config.secret))
@@ -152,6 +212,8 @@ impl Transport {
             .map_err(|e| NetError::Bind(e.to_string()))?;
         let (tx, rx) = mpsc::channel(1024);
         let transport = Self {
+            up: Arc::new(Mutex::new(Bucket::new())),
+            down: Arc::new(Mutex::new(Bucket::new())),
             endpoint,
             relays: config.relays.clone(),
             incoming: tx.clone(),
@@ -181,7 +243,7 @@ impl Transport {
     /// Waits until the endpoint is reachable through a relay (at most ten
     /// seconds). Without relays, direct addresses are available at once.
     pub async fn online(&self) {
-        if self.relays == Relays::Public {
+        if self.relays != Relays::Disabled {
             let _ =
                 tokio::time::timeout(std::time::Duration::from_secs(10), self.endpoint.online())
                     .await;
@@ -232,8 +294,23 @@ impl Transport {
             cache.insert(to, connection.clone());
         }
         // Peers answer on the connection we opened: read it too.
-        tokio::spawn(read_streams(connection.clone(), to, self.incoming.clone()));
+        tokio::spawn(read_streams(
+            connection.clone(),
+            to,
+            self.incoming.clone(),
+            self.down.clone(),
+        ));
         Ok(connection)
+    }
+
+    /// Changes the bandwidth limits (`docs/design.md` §5.3).
+    pub fn set_limits(&self, limits: Limits) {
+        if let Ok(mut up) = self.up.lock() {
+            up.rate = limits.up;
+        }
+        if let Ok(mut down) = self.down.lock() {
+            down.rate = limits.down;
+        }
     }
 
     /// Sends one message to `to`.
@@ -242,6 +319,13 @@ impl Transport {
     ///
     /// Fails if the peer cannot be reached.
     pub async fn send(&self, to: NodeId, channel: Channel, payload: &[u8]) -> Result<(), NetError> {
+        let wait = self
+            .up
+            .lock()
+            .map_or(std::time::Duration::ZERO, |mut b| b.take(payload.len() + 1));
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
         let connection = self.connection(to).await?;
         let result = async {
             let mut stream = connection
@@ -272,6 +356,7 @@ impl Transport {
         while let Some(incoming) = self.endpoint.accept().await {
             let tx = tx.clone();
             let connections = self.connections.clone();
+            let down = self.down.clone();
             tokio::spawn(async move {
                 let Ok(connection) = incoming.await else {
                     return;
@@ -280,7 +365,7 @@ impl Transport {
                 if let Ok(mut cache) = connections.lock() {
                     cache.entry(from).or_insert_with(|| connection.clone());
                 }
-                read_streams(connection, from, tx).await;
+                read_streams(connection, from, tx, down).await;
             });
         }
     }
@@ -292,13 +377,25 @@ impl Transport {
 }
 
 /// Delivers every message received on `connection`.
-async fn read_streams(connection: Connection, from: NodeId, tx: mpsc::Sender<Incoming>) {
+async fn read_streams(
+    connection: Connection,
+    from: NodeId,
+    tx: mpsc::Sender<Incoming>,
+    down: Arc<Mutex<Bucket>>,
+) {
     while let Ok(mut stream) = connection.accept_uni().await {
         let tx = tx.clone();
+        let down = down.clone();
         tokio::spawn(async move {
             let Ok(bytes) = stream.read_to_end(MAX_MESSAGE_LEN).await else {
                 return;
             };
+            let wait = down
+                .lock()
+                .map_or(std::time::Duration::ZERO, |mut b| b.take(bytes.len()));
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
             let Some((tag, payload)) = bytes.split_first() else {
                 return;
             };
@@ -378,6 +475,23 @@ mod tests {
         let expected = SecretKey::from_bytes(&[7; 32]).public();
 
         assert_eq!(t.id().as_bytes(), expected.as_bytes());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bucket_spreads_traffic_over_time() {
+        let mut bucket = Bucket::new();
+        bucket.rate = Some(1000);
+
+        let first = bucket.take(500);
+        let second = bucket.take(1500);
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        let later = bucket.take(1000);
+
+        assert!(first.as_millis() <= 500, "{first:?}");
+        assert!(second.as_millis() >= 1000, "{second:?}");
+        assert!(later.as_millis() <= 1000, "{later:?}");
+        bucket.rate = None;
+        assert!(bucket.take(1_000_000).is_zero());
     }
 
     #[test]

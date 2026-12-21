@@ -40,6 +40,15 @@ pub const PUBLIC_DIR: &str = "Espace public";
 /// Hidden folder of the user's tree holding rednet's own bookkeeping.
 const META_DIR: &str = ".rednet";
 const SHARES_FILE: &str = ".rednet/shares";
+const SETTINGS_FILE: &str = ".rednet/settings";
+
+/// Settings of a user, kept in their tree (shared by all their devices).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UserSettings {
+    /// Version retention chosen by the user (days), within the registry's
+    /// minimum; `None` follows the registry's default.
+    pub retention_days: Option<u32>,
+}
 
 /// File system failures.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1085,6 +1094,37 @@ impl<B: Backend> Fs<B> {
         }
         let bytes = postcard::to_stdvec(shares).map_err(|_| FsError::Corrupted)?;
         self.write(SHARES_FILE, &bytes).await
+    }
+
+    /// The user's settings.
+    ///
+    /// # Errors
+    ///
+    /// Fails if they cannot be read.
+    pub async fn settings(&self) -> Result<UserSettings, FsError> {
+        match self.read(SETTINGS_FILE).await {
+            Ok(bytes) => postcard::from_bytes(&bytes).map_err(|_| FsError::Corrupted),
+            Err(FsError::NotFound) => Ok(UserSettings::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Saves the user's settings.
+    ///
+    /// # Errors
+    ///
+    /// Fails if they cannot be written.
+    pub async fn set_settings(&self, settings: &UserSettings) -> Result<(), FsError> {
+        if self
+            .resolve(&format!("/{META_DIR}"))
+            .await?
+            .listing
+            .is_none()
+        {
+            self.mkdir(&format!("/{META_DIR}")).await?;
+        }
+        let bytes = postcard::to_stdvec(settings).map_err(|_| FsError::Corrupted)?;
+        self.write(SETTINGS_FILE, &bytes).await
     }
 
     /// Shares this user has granted.

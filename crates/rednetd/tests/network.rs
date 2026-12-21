@@ -361,7 +361,7 @@ async fn members_share_folders_and_the_public_space() {
     for dir in &dirs {
         daemons.push(daemon(dir.path()).await);
     }
-    ok(
+    let created = ok(
         &daemons[0],
         Request::Create {
             registry: "r".into(),
@@ -370,6 +370,7 @@ async fn members_share_folders_and_the_public_space() {
         },
     )
     .await;
+    let alice_mnemonic = created["mnemonic"].as_str().expect("words").to_owned();
     ok(
         &daemons[0],
         Request::RegisterNode {
@@ -494,5 +495,52 @@ async fn members_share_folders_and_the_public_space() {
             .expect("lines")
             .iter()
             .any(|l| l["what"] == "partagé avec Member1 (lecture)")
+    );
+
+    // Social recovery: Alice gives shares to both members; two rebuild her phrase.
+    let alice = ok(&daemons[0], Request::Status).await["registry"]["members"]
+        .as_array()
+        .expect("members")
+        .iter()
+        .find(|m| m["name"] == "Alice")
+        .map(|m| m["user"].as_str().unwrap_or_default().to_owned())
+        .expect("alice");
+    let mnemonic = alice_mnemonic.clone();
+    ok(
+        &daemons[0],
+        Request::SetRecovery {
+            threshold: 2,
+            holders: users.clone(),
+            mnemonic,
+        },
+    )
+    .await;
+    let mut shares = Vec::new();
+    for d in &daemons[1..] {
+        let request = Request::RecoveryShare {
+            user: alice.clone(),
+        };
+        eventually("recovery share", async || {
+            d.request(request.clone()).await.is_ok()
+        })
+        .await;
+        shares.push(
+            ok(d, request).await["share"]
+                .as_str()
+                .expect("share")
+                .to_owned(),
+        );
+    }
+    let recovered = ok(
+        &daemons[2],
+        Request::Recover {
+            threshold: 2,
+            shares,
+        },
+    )
+    .await;
+    assert_eq!(
+        recovered["mnemonic"].as_str(),
+        Some(alice_mnemonic.as_str())
     );
 }

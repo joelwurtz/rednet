@@ -312,3 +312,45 @@ fn rarely_online_node_is_demoted_and_its_fragments_moved() {
     );
     assert!(sim.fully_healthy(object), "seed {}", sim.seed());
 }
+
+#[test]
+fn a_leaving_member_s_fragments_move_before_they_go() {
+    let (mut sim, nodes) = registry(15, 8);
+    let objects: Vec<_> = (0..4).map(|i| sim.put(nodes[0], &photo(i))).collect();
+    let leaving = nodes[3];
+
+    sim.set_reliable(leaving, false);
+    sim.run_for(60_000);
+
+    for object in &objects {
+        assert!(
+            !sim.holders(*object).contains(&leaving),
+            "seed {}: still holds fragments",
+            sim.seed()
+        );
+        assert!(sim.fully_healthy(*object));
+    }
+    assert_eq!(sim.used_bytes(leaving), 0);
+}
+
+#[test]
+fn reducing_a_node_s_capacity_moves_its_excess_elsewhere() {
+    let (mut sim, nodes) = registry(16, 8);
+    let objects: Vec<_> = (0..6).map(|i| sim.put(nodes[0], &photo(i))).collect();
+    let shrinking = nodes[4];
+    let before = sim.used_bytes(shrinking);
+    assert!(before > 0);
+
+    sim.set_capacity(shrinking, before / 3);
+    sim.run_for(90_000);
+
+    assert!(
+        sim.used_bytes(shrinking) <= before / 3,
+        "{} > {}",
+        sim.used_bytes(shrinking),
+        before / 3
+    );
+    for object in objects {
+        assert!(sim.fully_healthy(object), "seed {}", sim.seed());
+    }
+}

@@ -233,6 +233,41 @@ enum Command {
         /// Path in your tree.
         path: String,
     },
+    /// Limits this node's bandwidth (kB/s), optionally not between two hours.
+    Bandwidth {
+        /// Upload limit in kB/s.
+        #[arg(long)]
+        up: Option<u64>,
+        /// Download limit in kB/s.
+        #[arg(long)]
+        down: Option<u64>,
+        /// Lift the limits from this hour (0-23)...
+        #[arg(long)]
+        unlimited_from: Option<u8>,
+        /// ...until this hour.
+        #[arg(long)]
+        unlimited_to: Option<u8>,
+    },
+    /// Sets how many days your old versions are kept.
+    Retention {
+        /// Days (at least the registry's minimum).
+        days: u32,
+    },
+    /// Deletes your old versions now (asks for your recovery phrase).
+    PurgeVersions,
+    /// Opens the recovery share you keep for a member who lost their phrase.
+    RecoveryShare {
+        /// Member id.
+        user: String,
+    },
+    /// Rebuilds your recovery phrase from shares handed by members.
+    Recover {
+        /// Shares needed.
+        #[arg(long)]
+        threshold: u8,
+        /// Shares (hex).
+        shares: Vec<String>,
+    },
     /// Stops the daemon.
     Stop,
 }
@@ -343,6 +378,21 @@ fn request(command: Command) -> anyhow::Result<Value> {
         Command::Unshare { id } => json!({ "cmd": "unshare", "id": id }),
         Command::Shares => json!({ "cmd": "shares" }),
         Command::History { path } => json!({ "cmd": "history", "path": path }),
+        Command::Bandwidth {
+            up,
+            down,
+            unlimited_from,
+            unlimited_to,
+        } => json!({
+            "cmd": "bandwidth", "up_kbps": up, "down_kbps": down,
+            "unlimited_from": unlimited_from, "unlimited_to": unlimited_to,
+        }),
+        Command::Retention { days } => json!({ "cmd": "retention", "days": days }),
+        Command::PurgeVersions => json!({ "cmd": "purge_versions", "mnemonic": ask_mnemonic()? }),
+        Command::RecoveryShare { user } => json!({ "cmd": "recovery_share", "user": user }),
+        Command::Recover { threshold, shares } => {
+            json!({ "cmd": "recover", "threshold": threshold, "shares": shares })
+        }
         Command::Stop => json!({ "cmd": "shutdown" }),
     })
 }
