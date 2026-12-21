@@ -1,0 +1,287 @@
+# rednet — Document de design
+
+> Statut : design validé (v1), aucune implémentation encore.
+> Dernière mise à jour : 2026-12-21
+
+## 1. Vision
+
+rednet est un système de fichiers distribué, **chiffré de bout en bout**, partagé entre les membres d'un **registre** (un cercle de confiance : amis, famille, association).
+
+Chaque membre alloue un espace disque sur une machine connectée. En échange, il obtient un quota de stockage sur le réseau : ses données sont chiffrées chez lui, découpées en fragments redondants (erasure coding) et réparties chez les autres membres. Personne d'autre que lui (et les personnes avec qui il partage) ne peut lire ses données. Si un disque meurt, les données sont reconstruites à partir des fragments restants.
+
+Pour l'utilisateur, rednet ressemble à Google Drive : un disque virtuel natif, avec accès à la demande et cache local.
+
+## 2. Hypothèses et modèle de menace
+
+### 2.1 Échelle
+
+- Cible principale : **5 à quelques dizaines de membres** par registre.
+- Doit rester fonctionnel jusqu'à **~200 membres**.
+- Hors périmètre : réseau ouvert de milliers de nœuds anonymes (pas d'incitation économique, pas de défense anti-Sybil à grande échelle).
+
+### 2.2 Adversaires
+
+| Adversaire | Capacités supposées | Défense |
+|---|---|---|
+| Extérieur (réseau, inconnu) | Totalement hostile : écoute, injection, rejeu | Transport chiffré et authentifié (QUIC/iroh), tout contenu chiffré et signé |
+| Membre curieux | Lit tout ce qui est stocké chez lui | Chiffrement côté client, métadonnées chiffrées, objets opaques |
+| Membre paresseux / tricheur | Prétend stocker sans le faire, disparaît sans prévenir | Preuves de stockage, mesure de disponibilité, réparation, exclusion |
+| Appareil ou compte piraté | Agit avec les clés de l'appareil : supprime, chiffre (rançongiciel), abuse des droits admin | Versions immuables + rétention, clé maître hors ligne, délai d'opposition sur les actions admin, révocation d'appareil |
+
+**Hors modèle** : coalition malveillante coordonnée de plusieurs membres légitimes visant à détruire des données ou corrompre le registre. Les membres étant vérifiés, ce risque est accepté.
+
+### 2.3 Limites assumées (à afficher clairement dans l'interface)
+
+- Un contenu déjà lu peut avoir été copié : la révocation et l'expiration ne protègent que l'accès **futur**.
+- Les lectures ne sont pas traçables de façon fiable (on sait qu'un nœud a récupéré des fragments, pas qui a déchiffré quoi).
+- Les relais et hébergeurs voient des métadonnées réseau (IP, volumes, horaires).
+
+## 3. Identités
+
+- **Clé maître utilisateur** (ed25519 + dérivation de clés de chiffrement) : l'identité. Conservée hors ligne idéalement.
+- **Clés d'appareil** : signées par la clé maître, utilisées au quotidien, révocables individuellement (appareil volé ≠ compte perdu).
+- **Récupération** :
+  - phrase mnémonique de **24 mots** ;
+  - **récupération sociale** optionnelle (activée par défaut, désactivable) : partage de Shamir de la clé maître entre membres choisis (ex. 3 parmi 5).
+- Certaines opérations exigent la clé maître : purge anticipée de la rétention, ajout/révocation d'appareil.
+
+## 4. Registre
+
+### 4.1 Contenu
+
+Le registre est l'état partagé du groupe :
+
+- identité du registre (clé publique du fondateur + identifiant) ;
+- membres, leurs appareils et leurs rôles ;
+- nœuds de stockage, leur domaine de panne, leur capacité déclarée ;
+- paramètres : redondance, rétention min/défaut, seuil de disponibilité, taille max de l'espace public, fréquence des preuves de stockage, relais ;
+- quotas et délégations de quota ;
+- actions admin en attente (délai d'opposition).
+
+### 4.2 Structure : graphe d'opérations signées
+
+- Le registre est un **DAG d'opérations signées** : chaque opération référence ses prédécesseurs par hash (BLAKE3).
+- Répliqué sur **tous les nœuds**, synchronisé par gossip.
+- **Pas de consensus** (pas de Raft) : impossible d'exiger une majorité en ligne avec des machines familiales.
+- Résolution déterministe des conflits : **la révocation l'emporte** ; à égalité, départage par hash. Tous les nœuds convergent vers le même état.
+- Le DAG constitue aussi le **journal d'audit du registre**.
+
+### 4.3 Gouvernance
+
+- Deux rôles : **ADMIN** et **UTILISATEUR**. Les admins invitent.
+- Actions **non destructrices** (inviter, augmenter la redondance, etc.) : effet immédiat.
+- Actions **destructrices** (exclure un membre, retirer un rôle admin, baisser la redondance ou la rétention, purger) : **délai d'opposition de 72 h**. Tous les membres sont notifiés, **n'importe quel autre admin peut annuler**.
+- Avertissement si le registre ne compte qu'un seul admin (au moins 2 recommandés).
+
+### 4.4 Invitation
+
+1. Un admin génère une **invitation à usage unique et à durée limitée** (lien ou QR code) contenant l'identifiant du registre et des adresses de nœuds d'amorçage.
+2. Le nouveau membre crée son identité.
+3. L'admin **signe** son entrée dans le registre.
+4. Optionnel (proposé par défaut) : comparaison d'un **code de vérification à 6 chiffres** hors bande pour détecter une invitation interceptée.
+
+### 4.5 Départ d'un membre
+
+| Cas | Fragments hébergés par le membre | Données propres du membre |
+|---|---|---|
+| **Départ annoncé** | Migrés ailleurs pendant un préavis | Accessibles pendant le préavis, puis supprimées |
+| **Disparition** (injoignable) | Reconstruits ailleurs après **7 jours** | Conservées **90 jours** (quota de solidarité), puis purge décidée par un admin |
+| **Exclusion** | Comme la disparition, immédiatement | Comme la disparition |
+
+Principe : une panne longue (réinstallation d'un NAS en 3 semaines) ne doit jamais coûter ses données à quelqu'un.
+
+## 5. Nœuds
+
+### 5.1 Types
+
+- **Nœud fiable** : disponibilité mesurée ≥ seuil du registre (défaut : 90 % sur 30 jours). Héberge des fragments et **gagne du quota**.
+- **Nœud intermittent** (PC personnel, portable) : **client** uniquement. Peut servir de **cache** de fragments pour accélérer les lectures, mais ce cache **ne compte jamais** dans la redondance.
+- Un nœud fiable qui passe sous le seuil est rétrogradé automatiquement ; ses fragments sont reconstruits ailleurs après un délai de grâce.
+- Chaque registre définit sa politique (seuils, types autorisés).
+
+### 5.2 Domaine de panne
+
+Chaque nœud déclare un **domaine de panne** (ex. `maison-dupont`). Le placement ne met jamais sur un même domaine plus de fragments d'un objet que la tolérance ne le permet.
+
+### 5.3 Ressources
+
+- **Espace réservé fixe** (ex. 500 Go), jamais dépassé.
+- **Limite de bande passante** montante/descendante, avec plages horaires.
+- **Réduction** de l'espace fourni : migration progressive des fragments en trop ; refusée si l'usage actuel du membre dépasse le nouveau quota.
+
+## 6. Stockage
+
+### 6.1 Pipeline d'écriture
+
+```
+fichier ──► découpage par contenu (CDC) ──► blocs
+blocs ──► chiffrement (XChaCha20-Poly1305, clé par objet) ──► blocs chiffrés
+blocs chiffrés ──► erasure coding Reed-Solomon (k parmi n) ──► n fragments
+n fragments ──► placement sur n nœuds fiables distincts (domaines de panne)
+```
+
+- Hash : **BLAKE3**. Signatures : **ed25519**.
+- **Déduplication uniquement intra-utilisateur** (jamais entre utilisateurs : le chiffrement convergent révèlerait qui possède quel fichier).
+
+### 6.2 Redondance adaptative
+
+- Paramètre du registre : **« tolérer la perte simultanée de X % des nœuds fiables »**, avec un minimum absolu (≥ 2 pertes).
+- Défaut : **3 pertes tolérées pour 10 nœuds**.
+- Calcul : `n = nombre de nœuds fiables disponibles`, `k = n − pertes tolérées`. Le ratio d'espace utile `k/n` est affiché (ex. « 6 nœuds, 2 pertes tolérées : 4/6 = 67 % utile »).
+- **Moins de 4 nœuds fiables** : réplication simple (copies complètes).
+- Arrivée/départ de nœuds : **réencodage progressif** en arrière-plan.
+
+### 6.3 Manifeste de placement
+
+Chaque objet stocké possède un manifeste :
+
+- identifiant opaque de l'objet ;
+- version de format, identifiant d'algorithmes ;
+- paramètres `k`, `n` ;
+- liste des fragments : nœud hébergeur + hash du fragment ;
+- identifiant de quota (pas l'identité du propriétaire en clair).
+
+Lisible par les hébergeurs, il ne révèle ni le nom, ni le contenu, ni le propriétaire.
+
+### 6.4 Placement
+
+- Placement initial par **rendezvous hashing**, contraint par les domaines de panne et l'espace libre.
+- Le placement effectif est **inscrit dans le manifeste**, qui fait foi : déplacements et rééquilibrages sans tout recalculer.
+
+### 6.5 Réparation (sans le propriétaire)
+
+- Les fragments sont du contenu **déjà chiffré** : la reconstruction et le réencodage ne nécessitent **aucune clé** du propriétaire.
+- Parmi les hébergeurs d'un objet, un **responsable de réparation** est élu de façon déterministe ; il reconstruit les fragments manquants et met à jour le manifeste.
+- Le réencodage (changement de `k`/`n`) utilise le même mécanisme.
+- Un nœud absent n'est pas immédiatement considéré comme mort : délais distincts « absent » / « mort » pour éviter des réparations inutiles.
+
+### 6.6 Quotas
+
+- Quota **proportionnel à l'espace fourni et prouvé**, multiplié par le ratio `k/n` du registre.
+- **Reçus signés** : un hébergeur qui accepte un fragment émet un reçu (identifiant de quota, taille, objet). Usage d'un membre = somme de ses reçus actifs.
+- Un hébergeur **refuse** un fragment si le quota publié par le registre est dépassé.
+- **Délégation de quota** : un membre peut céder une partie de son quota à un autre (signée, révocable, journalisée). Permet d'inclure des membres sans nœud fiable.
+
+### 6.7 Preuves de stockage
+
+Défis aléatoires périodiques (« hash du bloc X avec ce nonce »), fréquence réglable par le registre (défaut : quelques défis par jour et par nœud). Un nœud qui échoue perd sa fiabilité puis est exclu du placement.
+
+### 6.8 Versionnage des formats
+
+Chaque structure (fragment, manifeste, opération de registre, capability, reçu) porte un **numéro de version de format** et un **identifiant d'algorithme**. Le réencodage en arrière-plan sert aussi à migrer les anciennes données.
+
+## 7. Système de fichiers
+
+### 7.1 Arborescence chiffrée
+
+- Dossiers et noms de fichiers sont des **objets chiffrés** stockés et réparés comme les fichiers. Un seul mécanisme de stockage.
+- Chaque utilisateur a une **racine** dont la clé dérive de sa clé maître.
+- Un dossier partagé a **sa propre clé** : on le partage sans exposer le reste de l'arborescence.
+- Les hébergeurs ne distinguent pas un fichier d'un dossier.
+
+### 7.2 Versions et rétention
+
+- Toute modification crée une **version immuable**. Suppression et écrasement n'effacent rien physiquement pendant la rétention.
+- Le registre fixe une **rétention minimale** (ex. 7 jours, protection rançongiciel) et une **valeur par défaut** (ex. 30 jours).
+- Chaque utilisateur peut monter au-dessus du défaut ou redescendre jusqu'au minimum.
+- Les versions **comptent dans le quota du propriétaire**. Quota plein : suppression des plus anciennes versions au-delà du minimum.
+- **Purge anticipée** : uniquement avec la clé maître.
+- Les hébergeurs refusent toute suppression non signée ou ne respectant pas la rétention.
+
+### 7.3 Conflits
+
+- Modifications concurrentes d'un même fichier : **deux copies conservées** (`photo (conflit – PC-salon – 2026-12-21).jpg`), pas de fusion de contenu.
+- Métadonnées des dossiers (renommage, déplacement) : **CRDT**.
+
+### 7.4 Disque virtuel
+
+| OS | API | Notes |
+|---|---|---|
+| Linux | FUSE | Premier client |
+| Windows | Cloud Files API | Placeholders et icônes de synchro dans l'Explorateur |
+| macOS | File Provider | Extension d'application signée (compte développeur Apple) |
+
+Ordre : Linux → Windows → macOS. Mobile hors v1.
+
+### 7.5 Cache local
+
+- **LRU**, taille configurable par l'utilisateur et par appareil.
+- « **Toujours disponible hors-ligne** » sur fichier ou dossier : jamais évincé.
+- Hors-ligne : fichiers en cache lisibles et modifiables, écritures en file d'attente ; fichier non caché → erreur claire.
+
+### 7.6 Durabilité des écritures
+
+- Écriture **immédiate en local**, envoi en arrière-plan.
+- Une nouvelle version est **épinglée dans le cache** tant que ses `n` fragments ne sont pas tous placés.
+- L'état (en cours d'envoi / sauvegardé) est visible sur l'icône.
+
+## 8. Partage
+
+- Uniquement **entre membres du registre** en v1 (liens externes via passerelle HTTP : v2).
+- Cible : **fichier ou dossier** ; un dossier partagé inclut ses ajouts futurs.
+- Droits : **lecture** ou **lecture + écriture**, **expiration** optionnelle.
+- Mécanisme : **capabilities** signées, vérifiées par les hébergeurs (y compris l'expiration).
+- **Révocation** : rotation de clé ; le contenu futur devient illisible pour la personne révoquée.
+- Seul le **propriétaire** révoque et fait tourner les clés. **Pas de partage en cascade.**
+- Les écritures d'un bénéficiaire **comptent dans le quota du propriétaire**.
+
+## 9. Espace public
+
+- Lecture et écriture pour **tous les membres**.
+- Chaque fichier compte dans le quota de **celui qui l'a ajouté**.
+- Taille maximale fixée par le registre.
+- Supprimer ou modifier le fichier d'un autre : réservé à l'**auteur** ou aux **admins** ; les autres ne peuvent qu'ajouter.
+- Rétention applicable.
+
+## 10. Audit
+
+Deux journaux, en ajout seul, signés et chaînés par hash :
+
+| Journal | Contenu | Visibilité |
+|---|---|---|
+| **Registre** | Adhésions, rôles, paramètres, actions admin, délais d'opposition, délégations | Tous les membres, répliqué partout |
+| **Par fichier / dossier** | Création, versions, partages accordés/révoqués, écritures des bénéficiaires | Chiffré, propriétaire et bénéficiaires concernés |
+
+Les lectures ne sont pas tracées de façon fiable (voir 2.3).
+
+## 11. Réseau
+
+- **iroh** (QUIC, traversée de NAT, relais).
+- **Relais publics d'iroh par défaut** ; chaque registre peut configurer son **propre relais**.
+- Le relais ne voit pas le contenu, mais voit IP et volumes.
+
+## 12. Stack technique
+
+| Besoin | Choix |
+|---|---|
+| Langage | Rust |
+| Réseau P2P | iroh |
+| Erasure coding | reed-solomon-simd |
+| Hash | BLAKE3 |
+| Chiffrement symétrique | XChaCha20-Poly1305 |
+| Signatures | ed25519 |
+| Simulation | turmoil (ou couche réseau abstraite) |
+
+## 13. Stratégie de test
+
+- Le cœur est testé dans une **simulation déterministe** : dizaines de nœuds virtuels, pannes, partitions, disques corrompus, nœuds tricheurs. Scénarios rejouables à l'identique (graine).
+- **Invariant central** : *tant que les pannes restent sous le seuil configuré, aucune donnée n'est perdue.*
+- Aucune donnée réelle avant que la simulation ne valide cet invariant.
+
+## 14. Jalons v1
+
+1. **Cœur de stockage sans réseau** : chiffrement, CDC, erasure coding, manifestes, formats versionnés.
+2. **Simulation** : nœuds virtuels, placement, preuves de stockage, réparation, réencodage ; validation de l'invariant.
+3. **Registre** : identités/appareils, invitations, DAG d'opérations, rôles, délais d'opposition, quotas, délégations.
+4. **Réseau réel** (iroh) et démon Linux en ligne de commande.
+5. **Arborescence chiffrée**, versions, rétention, montage FUSE avec cache LRU.
+6. **Partage**, espace public, journaux d'audit.
+7. **Clients Windows** (Cloud Files API) puis **macOS** (File Provider).
+
+## 15. Hors v1
+
+- Application mobile (envoi automatique de photos).
+- Partage hors registre (passerelle HTTP).
+- Un nœud dans plusieurs registres (l'identifiant de registre est déjà présent dans tous les formats).
+- Rôles plus fins / gouvernance à seuil M-parmi-N.
+- Partage en cascade.

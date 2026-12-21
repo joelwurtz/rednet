@@ -1,0 +1,81 @@
+# AGENTS.md
+
+Instructions pour les agents (et humains) qui contribuent à rednet.
+
+## Le projet
+
+rednet est un système de fichiers distribué, chiffré de bout en bout, partagé entre les membres d'un registre de confiance (amis, famille, association). Les membres échangent de l'espace disque ; les données sont chiffrées côté client, découpées par erasure coding et réparties sur les nœuds des autres membres.
+
+**Le design de référence est [`docs/design.md`](docs/design.md). Lis-le avant toute contribution.** Toute décision qui s'en écarte doit d'abord être discutée, puis reportée dans ce document dans le même changement.
+
+## État actuel
+
+Aucune implémentation. Prochain jalon : **jalon 1 — cœur de stockage sans réseau** (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation (jalon 2) valide l'invariant de durabilité.
+
+## Organisation prévue du workspace
+
+Workspace Cargo, un crate par responsabilité (à créer au fil des jalons) :
+
+| Crate | Rôle | Jalon |
+|---|---|---|
+| `rednet-core` | Formats versionnés, crypto, découpage par contenu, erasure coding, manifestes | 1 |
+| `rednet-sim` | Simulation déterministe multi-nœuds, scénarios de pannes | 2 |
+| `rednet-registry` | Identités, DAG d'opérations signées, rôles, quotas, délégations | 3 |
+| `rednet-net` | Transport iroh, protocoles entre nœuds | 4 |
+| `rednetd` | Démon (nœud de stockage et client) | 4 |
+| `rednet-cli` | Ligne de commande | 4 |
+| `rednet-fs` | Arborescence chiffrée, cache LRU, intégrations OS (FUSE, Cloud Files, File Provider) | 5, 7 |
+
+La logique métier (placement, réparation, registre, quotas) ne dépend **jamais** directement du réseau, du disque ou de l'horloge : elle passe par des traits injectables, pour pouvoir tourner dans `rednet-sim`.
+
+## Commandes
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Les trois doivent passer avant tout commit.
+
+## Règles non négociables
+
+### Sécurité et cryptographie
+
+- **Aucune crypto maison.** Uniquement des crates établies et auditées : `blake3`, `chacha20poly1305` (XChaCha20-Poly1305), `ed25519-dalek`, `rand_core`/`getrandom`. Toute nouvelle dépendance crypto doit être justifiée.
+- Nonces aléatoires (192 bits pour XChaCha20) ; jamais de réutilisation de nonce avec une même clé.
+- Les secrets utilisent `zeroize`, ne sont jamais loggés, jamais dans un `Debug` dérivé, jamais dans un message d'erreur.
+- Comparaisons de secrets/MAC en temps constant.
+- Pas de déduplication entre utilisateurs (fuite d'information, voir design §6.1).
+- Rien de ce qu'un hébergeur reçoit ne doit révéler nom de fichier, contenu, type (fichier/dossier) ou propriétaire en clair.
+- Toute donnée venant du réseau ou du disque est **non fiable** : vérifier hash, signature et version de format avant usage ; pas de `unwrap`/`panic` sur ces chemins.
+
+### Formats
+
+- Chaque structure persistée ou échangée (fragment, manifeste, opération de registre, capability, reçu) porte une **version de format** et un **identifiant d'algorithme**.
+- Un changement de format = nouvelle version + chemin de lecture des anciennes. Ne jamais casser silencieusement un format existant.
+- L'identifiant de registre figure dans tous les formats.
+
+### Durabilité
+
+- **Invariant central** : tant que les pannes restent sous le seuil configuré, aucune donnée n'est perdue. Tout changement touchant le stockage, le placement, la réparation ou la rétention doit être couvert par un scénario de simulation qui vérifie cet invariant.
+- Une version n'est jamais évincée du cache local tant que tous ses fragments ne sont pas placés.
+- Rien n'est supprimé physiquement avant la fin de la rétention, sauf purge signée par la clé maître.
+
+## Tests
+
+- Approche test-first pour la logique métier.
+- Tests unitaires dans chaque crate ; scénarios distribués dans `rednet-sim`, rejouables par graine (seed). Un test de simulation qui échoue doit afficher sa graine.
+- Tests de propriétés (`proptest`) pour l'erasure coding, le chiffrement (aller-retour, falsification détectée) et la convergence du DAG du registre.
+
+## Style Rust
+
+- Édition 2024, `#![forbid(unsafe_code)]` partout sauf justification écrite (intégrations OS du jalon 5/7).
+- Erreurs : `thiserror` dans les bibliothèques, `anyhow` uniquement dans les binaires.
+- Async : `tokio`.
+- Code, identifiants et commentaires en **anglais** ; documentation de design en français.
+
+## Contributions
+
+- Commits petits et ciblés, un sujet par commit.
+- Mettre à jour `docs/design.md` dans le même changement si une décision évolue.
