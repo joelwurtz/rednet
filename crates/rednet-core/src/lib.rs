@@ -1,0 +1,4 @@
+//! Storage core of rednet.
+//!
+//! Turns plaintext objects into encrypted, erasure-coded fragments and back,
+//! without any network or disk access. See `docs/design.md` §6.
