@@ -16,8 +16,9 @@ struct Args {
     /// Address to listen on (e.g. 0.0.0.0:4433).
     #[arg(long, env = "REDNET_BIND")]
     bind: Option<std::net::SocketAddr>,
-    /// Disable relays (direct connections only).
-    #[arg(long)]
+    /// Disable relays (direct connections only), e.g. when every node is
+    /// on the same Tailscale network.
+    #[arg(long, env = "REDNET_NO_RELAY")]
     no_relay: bool,
     #[command(subcommand)]
     command: Option<Command>,

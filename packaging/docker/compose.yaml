@@ -16,5 +16,9 @@ services:
       # Owner of ./data on the NAS (see `id` on the NAS).
       PUID: "1000"
       PGID: "1000"
+      # Every node on the same Tailscale network: direct connections only,
+      # no public relay. Also set `network_mode: host` (and drop `ports`) so
+      # the container sees the Tailscale interface.
+      # REDNET_NO_RELAY: "true"
     ports:
       - "4433:4433/udp"
