@@ -75,7 +75,17 @@ impl Drop for CloudMount {
 }
 
 fn relative_path_of<T: Tree>(ctx: &Context<T>, info: &CF_CALLBACK_INFO) -> Option<String> {
-    // The file identity we attach to every placeholder is its tree path.
+    // The current path (the placeholder may have been renamed since it was
+    // created, so its identity can be stale).
+    if !info.NormalizedPath.is_null() {
+        // SAFETY: Windows passes a NUL-terminated volume-relative path,
+        // valid for the duration of the callback.
+        let normalized = unsafe { info.NormalizedPath.to_string() }.ok()?;
+        if let Some(path) = tree_path(&ctx.root, &normalized) {
+            return Some(path);
+        }
+    }
+    // Fallback: the identity we attached when creating the placeholder.
     if info.FileIdentity.is_null() || info.FileIdentityLength == 0 {
         return None;
     }
@@ -87,7 +97,6 @@ fn relative_path_of<T: Tree>(ctx: &Context<T>, info: &CF_CALLBACK_INFO) -> Optio
             info.FileIdentityLength as usize,
         )
     };
-    let _ = &ctx.root;
     String::from_utf8(bytes.to_vec()).ok()
 }
 
@@ -119,6 +128,19 @@ fn transfer(info: &CF_CALLBACK_INFO, offset: i64, data: &[u8], status: NTSTATUS)
     execute(info, CF_OPERATION_TYPE_TRANSFER_DATA, params);
 }
 
+/// Fails the rest of a fetch request (`offset..end`).
+fn fail(info: &CF_CALLBACK_INFO, offset: u64, end: u64) {
+    let mut params = CF_OPERATION_PARAMETERS::default();
+    params.Anonymous.TransferData = CF_OPERATION_PARAMETERS_0_0 {
+        Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+        CompletionStatus: STATUS_UNSUCCESSFUL,
+        Buffer: core::ptr::null(),
+        Offset: i64::try_from(offset).unwrap_or(0),
+        Length: i64::try_from(end.saturating_sub(offset)).unwrap_or(0),
+    };
+    execute(info, CF_OPERATION_TYPE_TRANSFER_DATA, params);
+}
+
 /// A program reads a placeholder: fetch the requested range from rednet.
 unsafe extern "system" fn on_fetch_data<T: Tree + 'static>(
     info: *const CF_CALLBACK_INFO,
@@ -137,12 +159,12 @@ unsafe extern "system" fn on_fetch_data<T: Tree + 'static>(
     };
     // SAFETY: this callback is registered for FETCH_DATA only.
     let fetch = unsafe { params.Anonymous.FetchData };
-    let Some(path) = relative_path_of(ctx, info) else {
-        transfer(info, fetch.RequiredFileOffset, &[], STATUS_UNSUCCESSFUL);
-        return;
-    };
     let start = u64::try_from(fetch.RequiredFileOffset).unwrap_or(0);
     let end = start + u64::try_from(fetch.RequiredLength).unwrap_or(0);
+    let Some(path) = relative_path_of(ctx, info) else {
+        fail(info, start, end);
+        return;
+    };
     let mut offset = start;
     while offset < end {
         let len = TRANSFER_CHUNK.min(end - offset);
@@ -155,14 +177,19 @@ unsafe extern "system" fn on_fetch_data<T: Tree + 'static>(
                     STATUS_SUCCESS,
                 );
                 offset += bytes.len() as u64;
+                // Windows rounds requests up to 4 KiB: a short read is the
+                // end of the file, and the request is fully served.
+                if (bytes.len() as u64) < len {
+                    return;
+                }
             }
-            _ => {
-                transfer(
-                    info,
-                    i64::try_from(offset).unwrap_or(0),
-                    &[],
-                    STATUS_UNSUCCESSFUL,
-                );
+            // Asked beyond the end of the file: nothing more to send.
+            Ok(_) if offset > start => return,
+            other => {
+                if let Err(e) = other {
+                    tracing::warn!(path, error = %e, "cannot fetch file content");
+                }
+                fail(info, offset, end);
                 return;
             }
         }
@@ -236,10 +263,16 @@ fn tree_path(root: &Path, volume_relative: &str) -> Option<String> {
         .map_or(root.as_str(), |(_, rest)| rest)
         .trim_end_matches('\\')
         .to_owned();
-    let rest = volume_relative
-        .strip_prefix(&root)?
-        .trim_start_matches('\\');
-    Some(rest.replace('\\', "/"))
+    // Windows paths are case-insensitive.
+    let head = volume_relative.get(..root.len())?;
+    if !head.eq_ignore_ascii_case(&root) {
+        return None;
+    }
+    let rest = volume_relative.get(root.len()..)?;
+    if !(rest.is_empty() || rest.starts_with('\\')) {
+        return None; // a sibling folder sharing the prefix
+    }
+    Some(rest.trim_start_matches('\\').replace('\\', "/"))
 }
 
 fn open(path: &Path, write: bool) -> windows::core::Result<HANDLE> {
@@ -357,6 +390,25 @@ fn update_placeholder(root: &Path, remote: &Remote) -> windows::core::Result<()>
             u32::try_from(identity.len()).unwrap_or(0),
             None,
             CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_DEHYDRATE,
+            None,
+            None,
+        )
+    }
+}
+
+/// Updates a placeholder's metadata without dropping its local data.
+fn refresh_metadata(root: &Path, remote: &Remote) -> windows::core::Result<()> {
+    let handle = Closing(open(&root.join(remote.path.replace('/', "\\")), true)?);
+    let meta = metadata(remote);
+    // SAFETY: valid handle and metadata for the duration of the call.
+    unsafe {
+        CfUpdatePlaceholder(
+            handle.0,
+            Some(&meta),
+            None,
+            0,
+            None,
+            CF_UPDATE_FLAG_MARK_IN_SYNC,
             None,
             None,
         )
@@ -482,6 +534,21 @@ fn reconcile<T: Tree>(ctx: &Context<T>) {
                         placeholders.get(path).copied().unwrap_or(false),
                     )
                     .map_err(|e| e.to_string())
+                })
+                .and_then(|()| {
+                    // Align size and date with the version just stored, so
+                    // the next pass does not see a remote change.
+                    let stat = ctx
+                        .runtime
+                        .block_on(ctx.fs.stat(path))
+                        .map_err(|e| e.to_string())?;
+                    let remote = Remote {
+                        path: path.clone(),
+                        kind: Kind::File,
+                        size: stat.size,
+                        mtime: stat.mtime,
+                    };
+                    refresh_metadata(&ctx.root, &remote).map_err(|e| e.to_string())
                 }),
             Action::CreateRemoteDir(path) => ctx
                 .runtime
@@ -505,8 +572,9 @@ fn reconcile<T: Tree>(ctx: &Context<T>) {
                 .map_err(|e| e.to_string())
             }
         };
-        if let Err(e) = result {
-            tracing::warn!(?action, error = %e, "synchronisation step failed");
+        match result {
+            Ok(()) => tracing::info!(?action, "synchronised"),
+            Err(e) => tracing::warn!(?action, error = %e, "synchronisation step failed"),
         }
     }
 }

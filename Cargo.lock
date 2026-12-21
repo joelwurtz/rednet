@@ -2776,6 +2776,7 @@ dependencies = [
  "rednet-cloudfiles",
  "serde_json",
  "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

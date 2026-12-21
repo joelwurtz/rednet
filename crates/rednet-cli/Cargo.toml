@@ -20,6 +20,7 @@ serde_json.workspace = true
 rednet-client = { path = "../rednet-client" }
 rednet-cloudfiles = { path = "../rednet-cloudfiles" }
 tokio.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

@@ -443,6 +443,20 @@ fn connect(_socket: &std::path::Path) -> anyhow::Result<Box<dyn Channel>> {
 /// talking to the daemon or service through its pipe, until Ctrl+C.
 #[cfg(windows)]
 fn mount_in_session(dir: &std::path::Path, mountpoint: &std::path::Path) -> anyhow::Result<()> {
+    // The disk usually runs without a console: log to a file.
+    let logs = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("rednet");
+    std::fs::create_dir_all(&logs)?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs.join("mount.log"))?;
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .with_writer(std::sync::Mutex::new(log))
+        .with_ansi(false)
+        .init();
     let runtime = tokio::runtime::Runtime::new()?;
     let client = std::sync::Arc::new(rednet_client::Client::new(dir));
     let mount = rednet_cloudfiles::mount(client, runtime.handle().clone(), mountpoint)?;
