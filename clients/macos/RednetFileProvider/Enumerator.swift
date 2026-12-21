@@ -1,27 +1,28 @@
-// Lists a folder for Finder. Changes are reported by re-listing: rednet's
-// directories are small CRDT states, cheap to read.
+// Lists a folder for Finder; the working set reports changes made elsewhere
+// (see WorkingSet). rednet's directories are small CRDT states, cheap to read.
 
 import FileProvider
 
 final class Enumerator: NSObject, NSFileProviderEnumerator {
-    let path: String
+    /// Folder path, or nil for the working set.
+    let path: String?
     let client = DaemonClient()
 
-    init(path: String) { self.path = path }
+    init(path: String?) { self.path = path }
 
     func invalidate() {}
 
-    private func items() throws -> [Item] {
-        guard path != "workingSet" else { return [] }
-        return try client.list(path).map { entry in
-            let name = entry["name"] as? String ?? ""
-            return Item(path: (path as NSString).appendingPathComponent(name), entry: entry)
-        }
-    }
-
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
+        guard let path else {
+            observer.finishEnumerating(upTo: nil)
+            return
+        }
         do {
-            observer.didEnumerate(try items())
+            let items = try client.list(path).map { entry in
+                Item(path: Item.child(of: path, entry["name"] as? String ?? ""), entry: entry)
+            }
+            WorkingSet.shared.listed(path, items)
+            observer.didEnumerate(items)
             observer.finishEnumerating(upTo: nil)
         } catch {
             observer.finishEnumeratingWithError(providerError(error))
@@ -30,18 +31,16 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         do {
-            observer.didUpdate(try items())
-            observer.finishEnumeratingChanges(upTo: currentAnchor(), moreComing: false)
+            let (updated, deleted) = try WorkingSet.shared.changes(client)
+            if !updated.isEmpty { observer.didUpdate(updated) }
+            if !deleted.isEmpty { observer.didDeleteItems(withIdentifiers: deleted) }
+            observer.finishEnumeratingChanges(upTo: WorkingSet.shared.currentAnchor, moreComing: false)
         } catch {
             observer.finishEnumeratingWithError(providerError(error))
         }
     }
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
-        completionHandler(currentAnchor())
-    }
-
-    private func currentAnchor() -> NSFileProviderSyncAnchor {
-        NSFileProviderSyncAnchor(Data("\(Date().timeIntervalSince1970)".utf8))
+        completionHandler(WorkingSet.shared.currentAnchor)
     }
 }

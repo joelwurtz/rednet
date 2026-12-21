@@ -107,7 +107,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
                     request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
         if containerItemIdentifier == .workingSet {
-            return Enumerator(path: "workingSet")
+            return Enumerator(path: nil)
         }
         return Enumerator(path: Item.path(for: containerItemIdentifier))
     }

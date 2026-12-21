@@ -10,4 +10,10 @@ xcodebuild -project Rednet.xcodeproj -scheme RednetFileProvider -configuration R
   -derivedDataPath .derived ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO ${SIGN:-CODE_SIGNING_ALLOWED=NO} build
 rm -rf build && mkdir -p build
 cp -R .derived/Build/Products/Release/RednetFileProvider.appex build/
+# Without a Developer ID, sign ad hoc: macOS only loads a sandboxed
+# extension, and the sandbox comes from the signed entitlements.
+if [ -z "${SIGN:-}" ]; then
+  codesign --force --sign - --entitlements RednetFileProvider/RednetFileProvider.entitlements \
+    build/RednetFileProvider.appex
+fi
 echo "extension ready: clients/macos/build/RednetFileProvider.appex"

@@ -102,26 +102,60 @@ mod file_provider {
 
     use block2::RcBlock;
     use objc2::AllocAnyThread;
-    use objc2_file_provider::{NSFileProviderDomain, NSFileProviderManager};
+    use objc2::rc::Retained;
+    use objc2_file_provider::{
+        NSFileProviderDomain, NSFileProviderManager,
+        NSFileProviderWorkingSetContainerItemIdentifier,
+    };
     use objc2_foundation::{NSError, NSString};
 
-    pub fn register() {
+    /// How often Finder is told to look for changes made elsewhere.
+    const CHANGES_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn domain() -> Retained<NSFileProviderDomain> {
         let identifier = NSString::from_str("rednet");
         let name = NSString::from_str("rednet");
+        // SAFETY: plain Objective-C initialiser with valid, retained arguments.
+        unsafe {
+            NSFileProviderDomain::initWithIdentifier_displayName(
+                NSFileProviderDomain::alloc(),
+                &identifier,
+                &name,
+            )
+        }
+    }
+
+    /// Registers the domain, then keeps Finder up to date with changes made
+    /// on other devices: the extension reports them when signalled.
+    pub fn register() {
         let done = RcBlock::new(|error: *mut NSError| {
             if !error.is_null() {
                 eprintln!("File Provider domain not registered");
             }
         });
-        // SAFETY: plain Objective-C calls with valid, retained arguments;
-        // the completion block is retained by the framework.
+        // SAFETY: plain Objective-C call with a valid domain; the completion
+        // block is retained by the framework.
+        unsafe { NSFileProviderManager::addDomain_completionHandler(&domain(), &done) };
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(CHANGES_EVERY);
+                signal_changes();
+            }
+        });
+    }
+
+    fn signal_changes() {
+        let done = RcBlock::new(|_: *mut NSError| {});
+        // SAFETY: the manager is obtained for a valid domain; the working set
+        // identifier is a framework constant; the block is retained by the
+        // framework.
         unsafe {
-            let domain = NSFileProviderDomain::initWithIdentifier_displayName(
-                NSFileProviderDomain::alloc(),
-                &identifier,
-                &name,
-            );
-            NSFileProviderManager::addDomain_completionHandler(&domain, &done);
+            if let Some(manager) = NSFileProviderManager::managerForDomain(&domain()) {
+                manager.signalEnumeratorForContainerItemIdentifier_completionHandler(
+                    NSFileProviderWorkingSetContainerItemIdentifier,
+                    &done,
+                );
+            }
         }
     }
 }

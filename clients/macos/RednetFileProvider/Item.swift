@@ -25,6 +25,10 @@ final class Item: NSObject, NSFileProviderItem {
         identifier == .rootContainer ? "/" : identifier.rawValue
     }
 
+    static func child(of folder: String, _ name: String) -> String {
+        (folder as NSString).appendingPathComponent(name)
+    }
+
     var itemIdentifier: NSFileProviderItemIdentifier { Item.identifier(for: path) }
 
     var parentItemIdentifier: NSFileProviderItemIdentifier {
@@ -47,9 +51,11 @@ final class Item: NSObject, NSFileProviderItem {
     var documentSize: NSNumber? { isFolder ? nil : NSNumber(value: size) }
     var contentModificationDate: Date? { modified }
 
-    /// Changes whenever the content changes (size and time).
+    /// Changes whenever the content changes (kind, size and time).
+    var stamp: String { "\(isFolder ? "d" : "f")-\(size)-\(modified.timeIntervalSince1970)" }
+
     var itemVersion: NSFileProviderItemVersion {
-        let stamp = Data("\(size)-\(modified.timeIntervalSince1970)".utf8)
-        return NSFileProviderItemVersion(contentVersion: stamp, metadataVersion: stamp)
+        let version = Data(stamp.utf8)
+        return NSFileProviderItemVersion(contentVersion: version, metadataVersion: version)
     }
 }

@@ -73,6 +73,7 @@
     },
     "macOS": {
       "minimumSystemVersion": "13.0",
+      "signingIdentity": "-",
       "entitlements": "../../../packaging/macos/Rednet.entitlements",
       "files": {
         "PlugIns/RednetFileProvider.appex": "../../../clients/macos/build/RednetFileProvider.appex"

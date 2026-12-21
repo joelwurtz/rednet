@@ -68,12 +68,35 @@ struct DaemonClient {
         (try request(["cmd": "ls", "path": path]) as? [[String: Any]]) ?? []
     }
 
+    /// Size of the pieces a file is read in.
+    static let chunk = 4 << 20
+
+    /// Copies a file of the tree to `destination`. The content travels over
+    /// the socket: the daemon cannot reach the extension's sandbox.
     func read(_ path: String, to destination: URL) throws {
-        _ = try request(["cmd": "read", "path": path, "dest": destination.path])
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+            throw DaemonError.failed("cannot create \(destination.lastPathComponent)")
+        }
+        let handle = try FileHandle(forWritingTo: destination)
+        defer { try? handle.close() }
+        var offset = 0
+        while true {
+            let reply = try request(["cmd": "read_at", "path": path, "offset": offset, "len": DaemonClient.chunk])
+            guard let encoded = (reply as? [String: Any])?["data"] as? String,
+                  let data = Data(base64Encoded: encoded) else {
+                throw DaemonError.failed("invalid read reply")
+            }
+            try handle.write(contentsOf: data)
+            offset += data.count
+            if data.count < DaemonClient.chunk { break }
+        }
     }
 
+    /// Stores the content of `source` (readable only by the extension) as
+    /// the file `path`.
     func write(_ path: String, from source: URL) throws {
-        _ = try request(["cmd": "write", "path": path, "source": source.path])
+        let data = try Data(contentsOf: source)
+        _ = try request(["cmd": "write_bytes", "path": path, "data": data.base64EncodedString()])
     }
 
     func mkdir(_ path: String) throws { _ = try request(["cmd": "mkdir", "path": path]) }
@@ -90,9 +113,20 @@ func providerError(_ error: Error) -> Error {
         return NSFileProviderError(.noSuchItem)
     case DaemonError.failed(let message) where message.contains("quota"):
         return NSFileProviderError(.insufficientQuota)
+    case DaemonError.failed(let message) where message.contains("already exists"):
+        return NSFileProviderError(.filenameCollision)
     case DaemonError.failed(let message) where message.contains("read-only") || message.contains("permission"):
         return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError)
+    case DaemonError.failed(let message):
+        // Finder only accepts Cocoa and File Provider errors.
+        return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
+                       userInfo: [NSLocalizedDescriptionKey: message])
     default:
-        return error
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain || nsError.domain == NSFileProviderErrorDomain {
+            return nsError
+        }
+        return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError,
+                       userInfo: [NSLocalizedDescriptionKey: nsError.localizedDescription])
     }
 }
