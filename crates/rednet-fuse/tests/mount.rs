@@ -47,16 +47,36 @@ fn tree_behaves_like_a_regular_disk() {
     )
     .expect("fs");
     fs.dir_ttl_ms = 0;
+    let space = Arc::new(rednet_fuse::Space::default());
+    space.set(80 << 30, 2 << 30);
     let Ok(session) = rednet_fuse::mount(
         Arc::new(fs),
         runtime.handle().clone(),
         mnt.path(),
         spool.path(),
+        space.clone(),
     ) else {
         eprintln!("FUSE mount not permitted here: skipped");
         return;
     };
     let root = mnt.path();
+
+    // `df` shows the quota as the disk's size.
+    let df = std::process::Command::new("stat")
+        .args(["-f", "-c", "%S %b %a"])
+        .arg(root)
+        .output()
+        .expect("stat");
+    let df = String::from_utf8_lossy(&df.stdout);
+    let fields: Vec<u64> = df
+        .split_whitespace()
+        .filter_map(|f| f.parse().ok())
+        .collect();
+    assert_eq!(
+        fields,
+        vec![4096, (80 << 30) / 4096, (78 << 30) / 4096],
+        "{df}"
+    );
 
     std::fs::create_dir(root.join("Photos")).expect("mkdir");
     std::fs::write(root.join("Photos/cat.jpg"), b"meow").expect("write");

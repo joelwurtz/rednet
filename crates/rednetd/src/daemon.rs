@@ -523,6 +523,8 @@ impl Daemon {
             internal: internal_tx,
             fs: None,
             mounted: None,
+            #[cfg(target_os = "linux")]
+            space: Arc::default(),
             chunk_puts: BTreeMap::new(),
             chunk_gets: BTreeMap::new(),
             record_puts: BTreeMap::new(),
@@ -746,6 +748,9 @@ struct Actor {
     fs: Option<FileSystem>,
     /// Mounted FUSE session (unmounts when dropped).
     mounted: Option<Box<dyn std::any::Any + Send>>,
+    /// Size of the mounted disk: the user's quota and usage.
+    #[cfg(target_os = "linux")]
+    space: Arc<rednet_fuse::Space>,
     chunk_puts: BTreeMap<Digest, Vec<ChunkPut>>,
     chunk_gets: BTreeMap<Digest, Vec<ChunkGet>>,
     record_puts: Waiters<()>,
@@ -1013,6 +1018,7 @@ impl Actor {
         if now.saturating_sub(self.last_refresh) >= 60_000 {
             self.last_refresh = now;
             self.refresh();
+            self.update_space();
         }
         self.node.tick(now);
         use chrono::Timelike;
@@ -1680,7 +1686,9 @@ impl Actor {
             tokio::runtime::Handle::current(),
             Path::new(mountpoint),
             &self.dir.join("spool"),
+            self.space.clone(),
         )?;
+        self.update_space();
         self.mounted = Some(Box::new(session));
         Ok(json!({ "mounted": mountpoint }))
     }
@@ -2254,6 +2262,24 @@ impl Actor {
         Ok(json!({ "op": hex::encode(op.hash().0) }))
     }
 
+    /// The user's quota on the network and the bytes they use.
+    fn quota(&self, state: &State) -> Option<(u64, u64)> {
+        let user = self.user()?;
+        let usable = self.node.plan().map_or(0, |p| p.usable_percent());
+        Some((
+            state.quota(user, usable, |_| true),
+            self.node.usage(QuotaId(user.0)),
+        ))
+    }
+
+    /// Gives the mounted disk its size (`df`, file managers).
+    fn update_space(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some((quota, used)) = self.state().and_then(|state| self.quota(&state)) {
+            self.space.set(quota, used);
+        }
+    }
+
     fn status(&self) -> Value {
         let mut status = json!({
             "node": hex::encode(self.node.id().as_bytes()),
@@ -2369,11 +2395,10 @@ impl Actor {
                 })
             })
             .collect();
-        let quota = self.user().map(|u| {
-            let usable = plan.map_or(0, |p| p.usable_percent());
+        let quota = self.quota(&state).map(|(quota, used)| {
             json!({
-                "quota_bytes": state.quota(u, usable, |_| true),
-                "used_bytes": self.node.usage(QuotaId(u.0)),
+                "quota_bytes": quota,
+                "used_bytes": used,
             })
         });
         status["registry"] = json!({

@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner,
     MountOption, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, SetAttr, WriteFlags,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, SetAttr, WriteFlags,
 };
 use rednet_fs::{Backend, Fs, FsError, Kind, Stat};
 use tokio::runtime::Handle;
@@ -25,6 +25,35 @@ use tokio::runtime::Handle;
 /// Attributes are never cached by the kernel: a file's size changes as soon
 /// as a write or a remote update lands, and a stale size truncates reads.
 const TTL: Duration = Duration::ZERO;
+
+/// Block size reported to `statfs` (what `df` divides by).
+const BLOCK_SIZE: u32 = 4096;
+const BLOCK: u64 = BLOCK_SIZE as u64;
+
+/// Size of the disk as shown by `df` and file managers: the user's quota on
+/// the network and what they already use. Shared with the daemon, which
+/// updates it as the registry changes; zero until the quota is known.
+#[derive(Debug, Default)]
+pub struct Space {
+    total: AtomicU64,
+    used: AtomicU64,
+}
+
+impl Space {
+    /// Sets the quota and the bytes used, in bytes.
+    pub fn set(&self, total: u64, used: u64) {
+        self.total.store(total, Ordering::Relaxed);
+        self.used.store(used, Ordering::Relaxed);
+    }
+
+    /// Total and free blocks of [`BLOCK`] bytes (free never below zero).
+    #[must_use]
+    pub fn blocks(&self) -> (u64, u64) {
+        let total = self.total.load(Ordering::Relaxed);
+        let used = self.used.load(Ordering::Relaxed);
+        (total / BLOCK, total.saturating_sub(used) / BLOCK)
+    }
+}
 
 fn errno(e: &FsError) -> Errno {
     match e {
@@ -99,6 +128,7 @@ pub struct FuseFs<B: Backend + 'static> {
     next_fh: AtomicU64,
     uid: u32,
     gid: u32,
+    space: Arc<Space>,
 }
 
 fn join(parent: &str, name: &OsStr) -> String {
@@ -115,12 +145,18 @@ fn time(ms: u64) -> SystemTime {
 }
 
 impl<B: Backend + 'static> FuseFs<B> {
-    /// Wraps a file system; `spool` keeps writes until they are uploaded.
+    /// Wraps a file system; `spool` keeps writes until they are uploaded,
+    /// `space` gives the size reported to `statfs`.
     ///
     /// # Errors
     ///
     /// Fails if the spool directory cannot be created.
-    pub fn new(fs: Arc<Fs<B>>, runtime: Handle, spool: &Path) -> std::io::Result<Self> {
+    pub fn new(
+        fs: Arc<Fs<B>>,
+        runtime: Handle,
+        spool: &Path,
+        space: Arc<Space>,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(spool)?;
         // Files appear as owned by whoever runs the daemon (the spool owner).
         let meta = std::fs::metadata(spool)?;
@@ -139,6 +175,7 @@ impl<B: Backend + 'static> FuseFs<B> {
             next_fh: AtomicU64::new(1),
             uid,
             gid,
+            space,
         };
         this.replay_spool()?;
         Ok(this)
@@ -632,6 +669,11 @@ impl<B: Backend + 'static> Filesystem for FuseFs<B> {
         reply.ok();
     }
 
+    fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
+        let (blocks, free) = self.space.blocks();
+        reply.statfs(blocks, free, free, 0, 0, BLOCK_SIZE, 255, BLOCK_SIZE);
+    }
+
     fn readdir(
         &self,
         _req: &Request,
@@ -678,8 +720,8 @@ const fn libc_o_trunc() -> i32 {
     0o1000
 }
 
-/// Mounts `fs` at `mountpoint` in a background thread. The returned session
-/// unmounts when dropped.
+/// Mounts `fs` at `mountpoint` in a background thread, with the size given
+/// by `space`. The returned session unmounts when dropped.
 ///
 /// # Errors
 ///
@@ -689,12 +731,29 @@ pub fn mount<B: Backend + 'static>(
     runtime: Handle,
     mountpoint: &Path,
     spool: &Path,
+    space: Arc<Space>,
 ) -> std::io::Result<fuser::BackgroundSession> {
-    let adapter = FuseFs::new(fs, runtime, spool)?;
+    let adapter = FuseFs::new(fs, runtime, spool, space)?;
     let mut config = fuser::Config::default();
     config.mount_options = vec![
         MountOption::FSName("rednet".into()),
         MountOption::DefaultPermissions,
     ];
     fuser::spawn_mount(adapter, mountpoint, &config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_is_reported_in_blocks_and_never_negative() {
+        let space = Space::default();
+        assert_eq!(space.blocks(), (0, 0));
+        space.set(10 * BLOCK + 100, 3 * BLOCK);
+        assert_eq!(space.blocks(), (10, 7));
+        // Over quota (e.g. after the capacity shrank): nothing free.
+        space.set(2 * BLOCK, 5 * BLOCK);
+        assert_eq!(space.blocks(), (2, 0));
+    }
 }
