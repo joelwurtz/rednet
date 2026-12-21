@@ -97,6 +97,16 @@ pub enum Scheme {
 }
 
 impl Scheme {
+    /// Whether the parameters can describe a stored object: at least one
+    /// copy, or at least one data and one recovery fragment.
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        match self {
+            Self::ErasureCoding { data, total } => data >= 1 && data < total,
+            Self::Replication { copies } => copies >= 1,
+        }
+    }
+
     /// Fragments needed to rebuild the object, and fragments produced.
     fn data_and_total(self) -> (u16, u16) {
         match self {

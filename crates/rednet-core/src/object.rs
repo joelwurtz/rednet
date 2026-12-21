@@ -13,6 +13,11 @@ const SEAL_AAD_V1: &[u8] = b"rednet object v1 xchacha20poly1305";
 const NONCE_CONTEXT_V1: &str = "rednet 2026-12 object nonce v1";
 const NONCE_LEN: usize = 24;
 
+/// Largest plaintext a single object may hold (64 MiB). Files are split into
+/// much smaller content-defined chunks before reaching this layer; the bound
+/// keeps every fragment length within the formats' 32-bit length field.
+pub const MAX_OBJECT_LEN: usize = 64 * 1024 * 1024;
+
 /// Symmetric key protecting one object (or every object of a dedup domain).
 ///
 /// The bytes are wiped on drop and never printed.
@@ -53,7 +58,7 @@ impl RegistryId {
 
 /// BLAKE3 digest identifying a byte string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Digest([u8; 32]);
+pub struct Digest(pub(crate) [u8; 32]);
 
 impl Digest {
     fn of(bytes: &[u8]) -> Self {
@@ -71,11 +76,11 @@ impl Digest {
 /// anything about its content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
-    registry: RegistryId,
-    id: Digest,
-    scheme: Scheme,
-    sealed_len: u64,
-    fragment_digests: Vec<Digest>,
+    pub(crate) registry: RegistryId,
+    pub(crate) id: Digest,
+    pub(crate) scheme: Scheme,
+    pub(crate) sealed_len: u64,
+    pub(crate) fragment_digests: Vec<Digest>,
 }
 
 impl Manifest {
@@ -100,9 +105,12 @@ impl Manifest {
     /// Whether `fragment` is one of this object's fragments, unaltered.
     #[must_use]
     pub fn is_intact(&self, fragment: &Fragment) -> bool {
-        self.fragment_digests
-            .get(usize::from(fragment.index))
-            .is_some_and(|expected| *expected == Digest::of(&fragment.bytes))
+        fragment.registry == self.registry
+            && fragment.object == self.id
+            && self
+                .fragment_digests
+                .get(usize::from(fragment.index))
+                .is_some_and(|expected| *expected == Digest::of(&fragment.bytes))
     }
 
     /// Expected digest of each fragment, by fragment index.
@@ -115,15 +123,23 @@ impl Manifest {
 /// One piece of a sealed object, stored on one node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fragment {
-    index: u16,
-    bytes: Vec<u8>,
+    pub(crate) registry: RegistryId,
+    pub(crate) object: Digest,
+    pub(crate) index: u16,
+    pub(crate) bytes: Vec<u8>,
 }
 
 impl Fragment {
-    /// Creates a fragment received from storage or the network.
+    /// Registry the fragment's object belongs to.
     #[must_use]
-    pub fn new(index: u16, bytes: Vec<u8>) -> Self {
-        Self { index, bytes }
+    pub fn registry(&self) -> RegistryId {
+        self.registry
+    }
+
+    /// Identifier of the object this fragment is part of.
+    #[must_use]
+    pub fn object(&self) -> Digest {
+        self.object
     }
 
     /// Position of this fragment in the manifest.
@@ -156,18 +172,30 @@ pub fn encode(
     key: &ObjectKey,
     scheme: Scheme,
 ) -> Result<(Manifest, Vec<Fragment>), EncodeError> {
+    if !scheme.is_valid() {
+        return Err(EncodeError::UnsupportedScheme(scheme));
+    }
+    if plaintext.len() > MAX_OBJECT_LEN {
+        return Err(EncodeError::TooLarge);
+    }
     let sealed = seal(registry, plaintext, key)?;
     let sealed_len = u64::try_from(sealed.len()).map_err(|_| EncodeError::TooLarge)?;
     let shards = split(&sealed, scheme)?;
+    let id = Digest::of(&sealed);
     let fragment_digests = shards.iter().map(|shard| Digest::of(shard)).collect();
     let fragments = shards
         .into_iter()
         .zip(0u16..)
-        .map(|(bytes, index)| Fragment { index, bytes })
+        .map(|(bytes, index)| Fragment {
+            registry,
+            object: id,
+            index,
+            bytes,
+        })
         .collect();
     let manifest = Manifest {
         registry,
-        id: Digest::of(&sealed),
+        id,
         scheme,
         sealed_len,
         fragment_digests,
@@ -342,7 +370,7 @@ pub enum EncodeError {
     /// The erasure coding library rejects these fragment counts.
     #[error("unsupported redundancy scheme {0:?}")]
     UnsupportedScheme(Scheme),
-    /// The object does not fit in the format's size fields.
+    /// The plaintext exceeds [`MAX_OBJECT_LEN`].
     #[error("object too large")]
     TooLarge,
     /// Encryption failed.
@@ -415,9 +443,9 @@ mod tests {
         }
     }
     fn tamper(fragment: &Fragment) -> Fragment {
-        let mut bytes = fragment.bytes().to_vec();
-        bytes[0] ^= 0xff;
-        Fragment::new(fragment.index(), bytes)
+        let mut tampered = fragment.clone();
+        tampered.bytes[0] ^= 0xff;
+        tampered
     }
 
     #[test]
@@ -541,14 +569,64 @@ mod tests {
         let (manifest, fragments) =
             encode(REGISTRY, b"family album", &key(), FOUR_OF_SIX).expect("encode");
 
+        // The attacker rewrites the registry everywhere it appears in clear.
+        let other = RegistryId::from_bytes([2; 32]);
         let replayed = Manifest {
-            registry: RegistryId::from_bytes([2; 32]),
+            registry: other,
             ..manifest
         };
+        let fragments: Vec<Fragment> = fragments
+            .into_iter()
+            .map(|f| Fragment {
+                registry: other,
+                ..f
+            })
+            .collect();
 
         assert_eq!(
             decode(&replayed, &fragments, &key()),
             Err(DecodeError::Decryption)
+        );
+    }
+    #[test]
+    fn impossible_schemes_are_refused_at_encoding() {
+        for scheme in [
+            Scheme::Replication { copies: 0 },
+            Scheme::ErasureCoding { data: 0, total: 3 },
+            Scheme::ErasureCoding { data: 3, total: 3 },
+        ] {
+            assert_eq!(
+                encode(REGISTRY, b"x", &key(), scheme),
+                Err(EncodeError::UnsupportedScheme(scheme))
+            );
+        }
+    }
+    #[test]
+    fn objects_above_the_maximum_size_are_refused() {
+        let too_large = vec![0; MAX_OBJECT_LEN + 1];
+
+        assert_eq!(
+            encode(REGISTRY, &too_large, &key(), FOUR_OF_SIX),
+            Err(EncodeError::TooLarge)
+        );
+    }
+    #[test]
+    fn fragments_of_another_object_are_ignored() {
+        let (manifest, fragments) =
+            encode(REGISTRY, b"a.jpg", &key(), FOUR_OF_SIX).expect("encode");
+        let (_, foreign) = encode(REGISTRY, b"b.jpg", &key(), FOUR_OF_SIX).expect("encode");
+        let mixed: Vec<Fragment> = fragments[..3]
+            .iter()
+            .chain(&foreign[3..])
+            .cloned()
+            .collect();
+
+        assert_eq!(
+            decode(&manifest, &mixed, &key()),
+            Err(DecodeError::NotEnoughFragments {
+                needed: 4,
+                available: 3
+            })
         );
     }
 }

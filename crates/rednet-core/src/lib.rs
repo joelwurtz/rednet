@@ -3,5 +3,6 @@
 //! Turns plaintext objects into encrypted, erasure-coded fragments and back,
 //! without any network or disk access. See `docs/design.md` §6.
 
+pub mod format;
 pub mod object;
 pub mod redundancy;
