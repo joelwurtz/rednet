@@ -197,6 +197,14 @@ Chaque structure (fragment, manifeste, opération de registre, capability, reçu
 - Un dossier partagé a **sa propre clé** : on le partage sans exposer le reste de l'arborescence.
 - Les hébergeurs ne distinguent pas un fichier d'un dossier.
 
+### 7.1 bis Têtes de dossiers mutables
+
+- Un dossier est identifié par sa **clé publique d'écriture** : `DirId = BLAKE3(clé publique)`. Son contenu est un **enregistrement mutable** chiffré (XChaCha20-Poly1305, clé de lecture du dossier) et signé (ed25519, clé d'écriture). Un hébergeur vérifie la signature sans pouvoir lire le dossier ; un détenteur de la seule clé de lecture ne peut pas écrire.
+- Chaque version porte une **horloge vectorielle** (un compteur par appareil). Les hébergeurs gardent toutes les versions non dominées ; le lecteur les fusionne.
+- Le contenu d'un dossier est un **CRDT d'opérations** (ajout/remplacement, suppression) : la fusion est l'union des opérations, les appareils hors-ligne convergent toujours. Les horodatages des opérations sont strictement croissants au sein d'un dossier.
+- Les enregistrements sont répliqués sur les 5 nœuds fiables les mieux classés (rendezvous) ; lecture et écriture à la majorité ; anti-entropie entre hébergeurs.
+- La racine de l'arborescence d'un utilisateur dérive de sa clé maître : tous ses appareils la retrouvent.
+
 ### 7.2 Versions et rétention
 
 - Toute modification crée une **version immuable**. Suppression et écrasement n'effacent rien physiquement pendant la rétention.
@@ -204,7 +212,8 @@ Chaque structure (fragment, manifeste, opération de registre, capability, reçu
 - Chaque utilisateur peut monter au-dessus du défaut ou redescendre jusqu'au minimum.
 - Les versions **comptent dans le quota du propriétaire**. Quota plein : suppression des plus anciennes versions au-delà du minimum.
 - **Purge anticipée** : uniquement avec la clé maître.
-- Les hébergeurs refusent toute suppression non signée ou ne respectant pas la rétention.
+- Les hébergeurs refusent toute suppression ne venant pas d'un appareil du propriétaire (authentifié par le transport) ou ne respectant pas la rétention minimale, comptée depuis le commit de l'objet sur l'hébergeur.
+- Le **ramasse-miettes** (périodique, côté propriétaire) compacte les dossiers (versions remplacées plus anciennes que la rétention), puis libère les blocs que plus aucune opération ne référence — un bloc partagé par déduplication reste tant qu'un fichier l'utilise.
 
 ### 7.3 Conflits
 
@@ -228,6 +237,8 @@ Ordre : Linux → Windows → macOS. Mobile hors v1.
 - Hors-ligne : fichiers en cache lisibles et modifiables, écritures en file d'attente ; fichier non caché → erreur claire.
 
 ### 7.6 Durabilité des écritures
+
+- Avec le disque virtuel : à la fermeture d'un fichier, le contenu est écrit dans un **spool local** (fsync) puis envoyé en arrière-plan. La fermeture rend la main immédiatement, les lectures voient le nouveau contenu, et le spool est rejoué au montage suivant si le démon s'est arrêté avant la fin de l'envoi.
 
 - Écriture **immédiate en local**, envoi en arrière-plan.
 - Une nouvelle version est **épinglée dans le cache** tant que ses `n` fragments ne sont pas tous placés.

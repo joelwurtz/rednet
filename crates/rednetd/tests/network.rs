@@ -220,3 +220,130 @@ async fn state_survives_a_restart() {
         Some(1)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_devices_of_one_user_share_their_tree() {
+    let dirs: Vec<tempfile::TempDir> = (0..4).map(|_| tempfile::tempdir().expect("tmp")).collect();
+    let mut daemons = Vec::new();
+    for dir in &dirs {
+        daemons.push(daemon(dir.path()).await);
+    }
+    let created = ok(
+        &daemons[0],
+        Request::Create {
+            registry: "r".into(),
+            user: "Alice".into(),
+            device: "NAS".into(),
+        },
+    )
+    .await;
+    let mnemonic = created["mnemonic"].as_str().expect("words").to_owned();
+    ok(
+        &daemons[0],
+        Request::RegisterNode {
+            domain: "a".into(),
+            capacity_bytes: 1 << 30,
+        },
+    )
+    .await;
+    for (i, d) in daemons.iter().enumerate().skip(1).take(2) {
+        let invite = ok(
+            &daemons[0],
+            Request::Invite {
+                admin: false,
+                confirm: false,
+                valid_hours: 1,
+            },
+        )
+        .await;
+        ok(
+            d,
+            Request::Join {
+                link: invite["link"].as_str().expect("link").into(),
+                user: format!("u{i}"),
+                device: "PC".into(),
+            },
+        )
+        .await;
+        eventually("joined", async || members(d).await == i + 1).await;
+        ok(
+            d,
+            Request::RegisterNode {
+                domain: format!("d{i}"),
+                capacity_bytes: 1 << 30,
+            },
+        )
+        .await;
+    }
+    // Alice's laptop joins as a second device of her identity.
+    let laptop = &daemons[3];
+    ok(
+        laptop,
+        Request::JoinDevice {
+            peer: daemons[0].address().to_owned(),
+            mnemonic,
+            device: "laptop".into(),
+        },
+    )
+    .await;
+    eventually("laptop certified", async || {
+        let status = ok(laptop, Request::Status).await;
+        status["registry"]["members"].as_array().is_some_and(|m| {
+            m.iter()
+                .any(|u| u["devices"].as_array().is_some_and(|d| d.len() == 2))
+        })
+    })
+    .await;
+    for d in &daemons {
+        eventually("storage nodes known", async || storage_nodes(d).await == 3).await;
+    }
+
+    let source = dirs[0].path().join("report.pdf");
+    std::fs::write(&source, b"quarterly report").expect("write");
+    eventually("mkdir", async || {
+        daemons[0]
+            .request(Request::Mkdir {
+                path: "/Docs".into(),
+            })
+            .await
+            .is_ok()
+    })
+    .await;
+    let write = Request::Write {
+        path: "/Docs/report.pdf".into(),
+        source: source.display().to_string(),
+    };
+    eventually("write", async || {
+        match daemons[0].request(write.clone()).await {
+            Ok(_) => true,
+            Err(e) => {
+                let _ = e;
+                false
+            }
+        }
+    })
+    .await;
+
+    let listing = ok(
+        laptop,
+        Request::Ls {
+            path: "/Docs".into(),
+        },
+    )
+    .await;
+    assert_eq!(listing[0]["name"], "report.pdf");
+    let dest = dirs[3].path().join("copy.pdf");
+    ok(
+        laptop,
+        Request::Read {
+            path: "/Docs/report.pdf".into(),
+            dest: dest.display().to_string(),
+        },
+    )
+    .await;
+    assert_eq!(std::fs::read(&dest).expect("read"), b"quarterly report");
+
+    // Another member has their own, separate tree.
+    let theirs = ok(&daemons[1], Request::Ls { path: "/".into() }).await;
+    assert_eq!(theirs.as_array().map(Vec::len), Some(0));
+}

@@ -5,8 +5,10 @@
 //! data directory, and serves local requests (CLI, file system) through
 //! [`Daemon::request`] or a Unix control socket.
 
+pub mod backend;
 pub mod control;
 pub mod daemon;
 pub mod disk;
+pub mod files;
 
 pub use daemon::{Daemon, DaemonConfig, Request};

@@ -14,6 +14,7 @@ clap.workspace = true
 hex.workspace = true
 postcard.workspace = true
 rednet-core = { path = "../rednet-core" }
+rednet-fs = { path = "../rednet-fs" }
 rednet-net = { path = "../rednet-net" }
 rednet-node = { path = "../rednet-node" }
 rednet-registry = { path = "../rednet-registry" }
@@ -24,6 +25,9 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rednet-fuse = { path = "../rednet-fuse" }
 
 [dev-dependencies]
 tempfile = "3"

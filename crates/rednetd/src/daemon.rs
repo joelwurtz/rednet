@@ -23,7 +23,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::backend::{DaemonBackend, Internal};
 use crate::disk::DiskStore;
+use rednet_fs::dir::{ChunkRef, DirCap};
+use rednet_fs::{Fs, FsError, Owner};
+use rednet_node::codec::{decode_located, encode_located};
+use std::sync::Arc;
+
+type FileSystem = Arc<Fs<DaemonBackend>>;
+type Waiters<T> = BTreeMap<Digest, Vec<oneshot::Sender<Result<T, FsError>>>>;
+/// A file system waiting for a chunk upload: answer, key, length.
+type ChunkPut = (oneshot::Sender<Result<ChunkRef, FsError>>, [u8; 32], u32);
+/// A file system waiting for a chunk download: answer, key.
+type ChunkGet = (oneshot::Sender<Result<Vec<u8>, FsError>>, [u8; 32]);
 
 const DAY: u64 = 86_400_000;
 
@@ -173,6 +185,73 @@ pub enum Request {
     Audit,
     /// Stops the daemon.
     Shutdown,
+    /// Lists a directory of your tree.
+    Ls {
+        /// Path ("/" for the root).
+        path: String,
+    },
+    /// Creates a directory.
+    Mkdir {
+        /// Path.
+        path: String,
+    },
+    /// Copies a local file into your tree (a new version if it exists).
+    Write {
+        /// Path in the tree.
+        path: String,
+        /// Local file to read.
+        source: String,
+    },
+    /// Copies a file of your tree to a local file.
+    Read {
+        /// Path in the tree.
+        path: String,
+        /// Local file to write.
+        dest: String,
+    },
+    /// Removes a file or an empty directory (restorable during retention).
+    Rm {
+        /// Path.
+        path: String,
+    },
+    /// Moves or renames.
+    Mv {
+        /// Source path.
+        from: String,
+        /// Destination path.
+        to: String,
+    },
+    /// Version history of a file.
+    Versions {
+        /// Path.
+        path: String,
+    },
+    /// Makes an older version current again.
+    Restore {
+        /// Path.
+        path: String,
+        /// Version identifier (from `versions`).
+        version: String,
+    },
+    /// Keeps a file or directory always available offline (or not).
+    Offline {
+        /// Path.
+        path: String,
+        /// Whether to keep it offline.
+        enabled: bool,
+    },
+    /// Sets the size of the local cache.
+    CacheSize {
+        /// Bytes.
+        bytes: u64,
+    },
+    /// Mounts your tree as a disk (Linux, FUSE).
+    Mount {
+        /// Empty directory to mount on.
+        mountpoint: String,
+    },
+    /// Unmounts the tree.
+    Unmount,
     /// Stores a file of at most 64 MiB as one object; returns its reference.
     PutFile {
         /// File to read.
@@ -198,6 +277,12 @@ struct Identity {
     chunking: [u8; 32],
     dedup: [u8; 32],
     exchange: [u8; 32],
+}
+
+impl Identity {
+    fn device_public(&self) -> [u8; 32] {
+        DeviceKey::from_bytes(self.device).id().0
+    }
 }
 
 impl Drop for Identity {
@@ -257,6 +342,7 @@ impl Daemon {
         }
         let persisted: BTreeSet<OpHash> = log.iter().map(SignedOp::hash).collect();
         let (tx, rx) = mpsc::channel(64);
+        let (internal_tx, internal_rx) = mpsc::channel(256);
         let mut actor = Actor {
             dir: config.dir.clone(),
             identity,
@@ -272,10 +358,18 @@ impl Daemon {
             pending_join: None,
             pending_device: None,
             sync_every: u64::try_from(config.tick.as_millis() * 5).unwrap_or(5_000),
+            internal: internal_tx,
+            fs: None,
+            mounted: None,
+            chunk_puts: BTreeMap::new(),
+            chunk_gets: BTreeMap::new(),
+            record_puts: BTreeMap::new(),
+            record_gets: BTreeMap::new(),
+            last_gc: now_ms(),
         };
         actor.peers.insert(node_id, address.clone());
         actor.refresh();
-        tokio::spawn(actor.run(rx, incoming, config.tick));
+        tokio::spawn(actor.run(rx, incoming, internal_rx, config.tick));
         Ok(Self {
             requests: tx,
             node: node_id,
@@ -396,6 +490,15 @@ struct Actor {
     /// Device certificate to append once the registry log has arrived.
     pending_device: Option<Body>,
     sync_every: u64,
+    internal: mpsc::Sender<Internal>,
+    fs: Option<FileSystem>,
+    /// Mounted FUSE session (unmounts when dropped).
+    mounted: Option<Box<dyn std::any::Any + Send>>,
+    chunk_puts: BTreeMap<Digest, Vec<ChunkPut>>,
+    chunk_gets: BTreeMap<Digest, Vec<ChunkGet>>,
+    record_puts: Waiters<()>,
+    record_gets: Waiters<Vec<rednet_core::record::Record>>,
+    last_gc: u64,
 }
 
 impl Actor {
@@ -403,6 +506,7 @@ impl Actor {
         mut self,
         mut requests: mpsc::Receiver<(Request, Reply)>,
         mut incoming: mpsc::Receiver<Incoming>,
+        mut internal: mpsc::Receiver<Internal>,
         tick: Duration,
     ) {
         let mut ticker = tokio::time::interval(tick);
@@ -418,6 +522,7 @@ impl Actor {
                     self.on_request(request, reply);
                 }
                 Some(message) = incoming.recv() => self.on_incoming(message),
+                Some(request) = internal.recv() => self.on_internal(request),
                 _ = ticker.tick() => self.on_tick(),
                 else => break,
             }
@@ -463,10 +568,13 @@ impl Actor {
         config.policy =
             RedundancyPolicy::new(params.tolerated_loss_percent, params.min_tolerated_losses)
                 .unwrap_or_default();
-        config.capacity_bytes = state.nodes.get(&me).map_or(0, |n| n.capacity_bytes);
+        let capacity = state.nodes.get(&me).map_or(0, |n| n.capacity_bytes);
+        let capacity_changed = config.capacity_bytes != capacity;
+        config.capacity_bytes = capacity;
         config.dead_after = u64::from(params.dead_after_days) * DAY;
         config.reliable_uptime_percent = params.reliable_uptime_percent;
         config.audit_every = DAY / u64::from(params.audits_per_day.max(1));
+        config.retention_min = u64::from(params.retention_min_days) * DAY;
         if let Some(user) = self.identity.user {
             config.quota = QuotaId(user);
         }
@@ -486,6 +594,19 @@ impl Actor {
             })
             .collect();
         self.node.set_quotas(Some(quotas));
+        let devices: BTreeMap<NodeId, QuotaId> = state
+            .members
+            .iter()
+            .flat_map(|(user, m)| {
+                m.devices
+                    .keys()
+                    .map(move |d| (NodeId::from_bytes(d.0), QuotaId(user.0)))
+            })
+            .collect();
+        self.node.set_device_quotas(devices);
+        if capacity_changed {
+            self.node.announce();
+        }
         for (user, member) in &state.members {
             if member.status == Status::Purged {
                 self.node.purge_quota(QuotaId(user.0));
@@ -513,7 +634,7 @@ impl Actor {
         let transport = self.transport.clone();
         tokio::spawn(async move {
             if let Err(e) = transport.send(to, Channel::Registry, &bytes).await {
-                tracing::debug!(error = %e, "registry message not delivered");
+                tracing::debug!(error = %e, from = %hex::encode(&transport.id().as_bytes()[..3]), to = %hex::encode(&to.as_bytes()[..3]), "registry message not delivered");
             }
         });
     }
@@ -527,6 +648,18 @@ impl Actor {
     fn on_tick(&mut self) {
         let now = now_ms();
         self.node.tick(now);
+        // Hourly: drop versions past the retention and release their chunks.
+        if now.saturating_sub(self.last_gc) >= 3_600_000
+            && let (Some(fs), Some(state)) = (self.fs.clone(), self.state())
+        {
+            self.last_gc = now;
+            let retention = u64::from(state.params.retention_default_days) * DAY;
+            tokio::spawn(async move {
+                if let Err(e) = fs.collect_garbage(retention).await {
+                    tracing::warn!(error = %e, "garbage collection failed");
+                }
+            });
+        }
         if now.saturating_sub(self.last_sync) >= self.sync_every {
             self.last_sync = now;
             self.refresh();
@@ -559,8 +692,10 @@ impl Actor {
                         for address in addresses {
                             if let Ok(id) = self.transport.add_address(&address)
                                 && id != self.node.id()
+                                && self.peers.insert(id, address).is_none()
                             {
-                                self.peers.insert(id, address);
+                                // A newly reachable peer: learn its free space now.
+                                self.node.probe(id);
                             }
                         }
                     }
@@ -637,7 +772,7 @@ impl Actor {
                     let transport = self.transport.clone();
                     tokio::spawn(async move {
                         if let Err(e) = transport.send(to, Channel::Node, &bytes).await {
-                            tracing::debug!(error = %e, "node message not delivered");
+                            tracing::debug!(error = %e, from = %hex::encode(&transport.id().as_bytes()[..3]), to = %hex::encode(&to.as_bytes()[..3]), "node message not delivered");
                         }
                     });
                 }
@@ -649,6 +784,15 @@ impl Actor {
     fn on_event(&mut self, event: Event) {
         match event {
             Event::Durable { object } => {
+                let located = self.node.catalog().get(&object).map(encode_located);
+                for (reply, key, len) in self.chunk_waiters_put(object) {
+                    let _ = reply.send(Ok(ChunkRef {
+                        object: *object.as_bytes(),
+                        key,
+                        len,
+                        located: located.clone().unwrap_or_default(),
+                    }));
+                }
                 if let Some((reply, key)) = self.puts.remove(&object) {
                     let reference =
                         format!("{}:{}", hex::encode(object.as_bytes()), hex::encode(key));
@@ -656,11 +800,19 @@ impl Actor {
                 }
             }
             Event::QuotaExceeded { object } => {
+                for (reply, _, _) in self.chunk_waiters_put(object) {
+                    let _ = reply.send(Err(FsError::Backend("quota exceeded".into())));
+                }
                 if let Some((reply, _)) = self.puts.remove(&object) {
                     let _ = reply.send(Err("quota exceeded".to_owned()));
                 }
             }
             Event::PutFailed { object } => {
+                for (reply, _, _) in self.chunk_waiters_put(object) {
+                    let _ = reply.send(Err(FsError::Backend(
+                        "not enough reachable storage nodes".into(),
+                    )));
+                }
                 if let Some((reply, _)) = self.puts.remove(&object) {
                     let _ = reply.send(Err(
                         "upload failed: not enough reachable storage nodes".to_owned()
@@ -671,6 +823,11 @@ impl Actor {
                 manifest,
                 fragments,
             } => {
+                for (reply, key) in self.chunk_gets.remove(&manifest.id()).unwrap_or_default() {
+                    let result = object::decode(&manifest, &fragments, &ObjectKey::from_bytes(key))
+                        .map_err(|_| FsError::Corrupted);
+                    let _ = reply.send(result);
+                }
                 if let Some((reply, key, path)) = self.gets.remove(&manifest.id()) {
                     let result = object::decode(&manifest, &fragments, &ObjectKey::from_bytes(key))
                         .map_err(|e| e.to_string())
@@ -682,6 +839,9 @@ impl Actor {
                 }
             }
             Event::FetchFailed { object } => {
+                for (reply, _) in self.chunk_gets.remove(&object).unwrap_or_default() {
+                    let _ = reply.send(Err(FsError::NotFound));
+                }
                 if let Some((reply, _, _)) = self.gets.remove(&object) {
                     let _ = reply.send(Err("object unreachable".to_owned()));
                 }
@@ -692,8 +852,21 @@ impl Actor {
             Event::Reencoded { object, scheme } => {
                 tracing::info!(object = %hex::encode(object.as_bytes()), ?scheme, "re-encoded");
             }
-            // Records are used by the file system layer.
-            Event::RecordStored { .. } | Event::RecordFailed { .. } | Event::Records { .. } => {}
+            Event::RecordStored { id } => {
+                for reply in self.record_puts.remove(&id).unwrap_or_default() {
+                    let _ = reply.send(Ok(()));
+                }
+            }
+            Event::RecordFailed { id } => {
+                for reply in self.record_puts.remove(&id).unwrap_or_default() {
+                    let _ = reply.send(Err(FsError::Backend("directory not stored".into())));
+                }
+            }
+            Event::Records { id, records } => {
+                for reply in self.record_gets.remove(&id).unwrap_or_default() {
+                    let _ = reply.send(Ok(records.clone()));
+                }
+            }
             Event::AuditFailed { peer, .. } => {
                 tracing::warn!(peer = %hex::encode(peer.as_bytes()), "proof of storage failed");
             }
@@ -744,8 +917,176 @@ impl Actor {
         }
     }
 
+    fn chunk_waiters_put(&mut self, object: Digest) -> Vec<ChunkPut> {
+        self.chunk_puts.remove(&object).unwrap_or_default()
+    }
+
+    /// The user's tree, once this device has an identity.
+    fn filesystem(&mut self) -> anyhow::Result<FileSystem> {
+        if let Some(fs) = &self.fs {
+            return Ok(fs.clone());
+        }
+        let user = self
+            .identity
+            .user
+            .ok_or_else(|| anyhow!("this device is not in a registry"))?;
+        let owner = Owner {
+            device: self.identity.device_public(),
+            user,
+            dedup: self.identity.dedup,
+            chunking: self.identity.chunking,
+        };
+        let fs = Fs::new(
+            DaemonBackend::new(self.internal.clone()),
+            owner,
+            DirCap::derive(&self.identity.tree),
+            &self.dir.join("cache"),
+            10 << 30,
+        )?;
+        let fs = Arc::new(fs);
+        self.fs = Some(fs.clone());
+        Ok(fs)
+    }
+
+    fn on_internal(&mut self, request: Internal) {
+        match request {
+            Internal::PutChunk {
+                plaintext,
+                key,
+                reply,
+            } => {
+                let result = (|| {
+                    let len = u32::try_from(plaintext.len())?;
+                    let scheme = self.node.plan()?.scheme();
+                    let registry = self.state().ok_or_else(|| anyhow!("not in a registry"))?.id;
+                    let (manifest, fragments) = object::encode(registry, &plaintext, &key, scheme)?;
+                    let id = manifest.id();
+                    if let Some(located) = self.node.catalog().get(&id) {
+                        return Ok(Err(ChunkRef {
+                            object: *id.as_bytes(),
+                            key: key.to_bytes(),
+                            len,
+                            located: encode_located(located),
+                        }));
+                    }
+                    let uploading = self.chunk_puts.contains_key(&id);
+                    if !uploading {
+                        self.node.put(manifest, fragments)?;
+                    }
+                    Ok::<_, anyhow::Error>(Ok((id, len)))
+                })();
+                match result {
+                    Ok(Ok((id, len))) => {
+                        self.chunk_puts
+                            .entry(id)
+                            .or_default()
+                            .push((reply, key.to_bytes(), len))
+                    }
+                    Ok(Err(done)) => {
+                        let _ = reply.send(Ok(done));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(FsError::Backend(format!("{e:#}"))));
+                    }
+                }
+            }
+            Internal::GetChunk { chunk, reply } => {
+                let object = Digest::from_bytes(chunk.object);
+                if !self.node.catalog().contains_key(&object) {
+                    match decode_located(&chunk.located) {
+                        Ok(located) => self.node.remember(located),
+                        Err(_) => {
+                            let _ = reply.send(Err(FsError::Corrupted));
+                            return;
+                        }
+                    }
+                }
+                let waiting = self.chunk_gets.contains_key(&object);
+                self.chunk_gets
+                    .entry(object)
+                    .or_default()
+                    .push((reply, chunk.key));
+                if !waiting && self.node.get(object).is_err() {
+                    for (reply, _) in self.chunk_gets.remove(&object).unwrap_or_default() {
+                        let _ = reply.send(Err(FsError::NotFound));
+                    }
+                }
+            }
+            Internal::PutRecord { record, reply } => {
+                let id = record.id();
+                self.record_puts.entry(id).or_default().push(reply);
+                self.node.put_record(record);
+            }
+            Internal::GetRecords { id, reply } => {
+                let waiting = self.record_gets.contains_key(&id);
+                self.record_gets.entry(id).or_default().push(reply);
+                if !waiting {
+                    self.node.get_records(id);
+                }
+            }
+            Internal::Release { chunk } => self.node.release(Digest::from_bytes(chunk.object)),
+        }
+    }
+
+    fn on_fs_request(&mut self, request: Request, reply: Reply) {
+        let fs = match self.filesystem() {
+            Ok(fs) => fs,
+            Err(e) => {
+                let _ = reply.send(Err(format!("{e:#}")));
+                return;
+            }
+        };
+        match request {
+            Request::Mount { mountpoint } => {
+                let _ = reply.send(self.mount(fs, &mountpoint).map_err(|e| format!("{e:#}")));
+            }
+            Request::Unmount => {
+                self.mounted = None;
+                let _ = reply.send(Ok(Value::Null));
+            }
+            other => {
+                tokio::spawn(async move {
+                    let result = crate::files::handle(&fs, other)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = reply.send(result);
+                });
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mount(&mut self, fs: FileSystem, mountpoint: &str) -> anyhow::Result<Value> {
+        self.mounted = None;
+        let session = rednet_fuse::mount(
+            fs,
+            tokio::runtime::Handle::current(),
+            Path::new(mountpoint),
+            &self.dir.join("spool"),
+        )?;
+        self.mounted = Some(Box::new(session));
+        Ok(json!({ "mounted": mountpoint }))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn mount(&mut self, _fs: FileSystem, _mountpoint: &str) -> anyhow::Result<Value> {
+        bail!("mounting is only available on Linux for now")
+    }
+
     fn on_request(&mut self, request: Request, reply: Reply) {
         match request {
+            request @ (Request::Ls { .. }
+            | Request::Mkdir { .. }
+            | Request::Write { .. }
+            | Request::Read { .. }
+            | Request::Rm { .. }
+            | Request::Mv { .. }
+            | Request::Versions { .. }
+            | Request::Restore { .. }
+            | Request::Offline { .. }
+            | Request::CacheSize { .. }
+            | Request::Mount { .. }
+            | Request::Unmount) => self.on_fs_request(request, reply),
             Request::PutFile { path } => {
                 if let Err(e) = self.put_file(&path, reply) {
                     tracing::debug!(error = %e, "put failed");
@@ -1012,7 +1353,21 @@ impl Actor {
                         .collect(),
                 ))
             }
-            Request::PutFile { .. } | Request::GetFile { .. } | Request::Shutdown => {
+            Request::Ls { .. }
+            | Request::Mkdir { .. }
+            | Request::Write { .. }
+            | Request::Read { .. }
+            | Request::Rm { .. }
+            | Request::Mv { .. }
+            | Request::Versions { .. }
+            | Request::Restore { .. }
+            | Request::Offline { .. }
+            | Request::CacheSize { .. }
+            | Request::Mount { .. }
+            | Request::Unmount
+            | Request::PutFile { .. }
+            | Request::GetFile { .. }
+            | Request::Shutdown => {
                 bail!("handled by the event loop")
             }
         }
@@ -1057,6 +1412,11 @@ impl Actor {
                     "domain": n.domain,
                     "capacity_bytes": n.capacity_bytes,
                     "uptime_percent": self.node.uptime_percent(NodeId::from_bytes(device.0)),
+                    "peer": self.node.peer_info(NodeId::from_bytes(device.0)).map(|(free, unseen, answered)| json!({
+                        "free_bytes": free,
+                        "unseen_ms": unseen,
+                        "answered": answered,
+                    })),
                 })
             })
             .collect();

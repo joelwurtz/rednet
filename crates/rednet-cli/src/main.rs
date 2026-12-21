@@ -140,6 +140,75 @@ enum Command {
         /// Where to write it.
         path: PathBuf,
     },
+    /// Lists a directory of your tree.
+    Ls {
+        /// Path in the tree.
+        #[arg(default_value = "/")]
+        path: String,
+    },
+    /// Creates a directory in your tree.
+    Mkdir {
+        /// Path in the tree.
+        path: String,
+    },
+    /// Copies a local file into your tree.
+    Upload {
+        /// Local file.
+        source: PathBuf,
+        /// Path in the tree.
+        path: String,
+    },
+    /// Copies a file of your tree to a local file.
+    Download {
+        /// Path in the tree.
+        path: String,
+        /// Local file.
+        dest: PathBuf,
+    },
+    /// Removes a file or empty directory (restorable during retention).
+    Rm {
+        /// Path in the tree.
+        path: String,
+    },
+    /// Moves or renames a file or directory.
+    Mv {
+        /// Source path.
+        from: String,
+        /// Destination path.
+        to: String,
+    },
+    /// Lists the versions of a file.
+    Versions {
+        /// Path in the tree.
+        path: String,
+    },
+    /// Makes an older version of a file current again.
+    Restore {
+        /// Path in the tree.
+        path: String,
+        /// Version id (see `versions`).
+        version: String,
+    },
+    /// Keeps a file or directory always available offline.
+    Offline {
+        /// Path in the tree.
+        path: String,
+        /// Stop keeping it offline.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Sets the local cache size, e.g. 20G.
+    Cache {
+        /// Size.
+        size: String,
+    },
+    /// Mounts your tree as a disk.
+    Mount {
+        /// Empty directory.
+        mountpoint: PathBuf,
+    },
+    /// Unmounts your tree.
+    Unmount,
     /// Stops the daemon.
     Stop,
 }
@@ -217,6 +286,28 @@ fn request(command: Command) -> anyhow::Result<Value> {
         Command::Get { reference, path } => {
             json!({ "cmd": "get_file", "reference": reference, "path": absolute(&path)? })
         }
+        Command::Ls { path } => json!({ "cmd": "ls", "path": path }),
+        Command::Mkdir { path } => json!({ "cmd": "mkdir", "path": path }),
+        Command::Upload { source, path } => {
+            json!({ "cmd": "write", "path": path, "source": absolute(&source)? })
+        }
+        Command::Download { path, dest } => {
+            json!({ "cmd": "read", "path": path, "dest": absolute(&dest)? })
+        }
+        Command::Rm { path } => json!({ "cmd": "rm", "path": path }),
+        Command::Mv { from, to } => json!({ "cmd": "mv", "from": from, "to": to }),
+        Command::Versions { path } => json!({ "cmd": "versions", "path": path }),
+        Command::Restore { path, version } => {
+            json!({ "cmd": "restore", "path": path, "version": version })
+        }
+        Command::Offline { path, off } => {
+            json!({ "cmd": "offline", "path": path, "enabled": !off })
+        }
+        Command::Cache { size } => json!({ "cmd": "cache_size", "bytes": parse_size(&size)? }),
+        Command::Mount { mountpoint } => {
+            json!({ "cmd": "mount", "mountpoint": absolute(&mountpoint)? })
+        }
+        Command::Unmount => json!({ "cmd": "unmount" }),
         Command::Stop => json!({ "cmd": "shutdown" }),
     })
 }

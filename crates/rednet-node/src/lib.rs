@@ -91,7 +91,7 @@ impl NodeConfig {
             dead_after: 7 * DAY,
             audit_every: HOUR,
             scan_every: 10 * MINUTE,
-            request_timeout: MINUTE,
+            request_timeout: 10 * SECOND,
             stage_ttl: HOUR,
             max_concurrent_repairs: 4,
             suspect_after_failures: 3,
@@ -919,6 +919,50 @@ impl<S: Store> Node<S> {
     /// Sets each user's quota (from the registry). `None` disables quotas.
     pub fn set_quotas(&mut self, quotas: Option<BTreeMap<QuotaId, u64>>) {
         self.quotas = quotas;
+    }
+
+    /// Probes a peer now (e.g. its address was just learned).
+    pub fn probe(&mut self, node: NodeId) {
+        if node != self.id && self.members.contains_key(&node) {
+            self.send(node, Message::Ping);
+            self.flush();
+        }
+    }
+
+    /// Tells every member this node's free space and hosted usage now (after
+    /// its capacity changed), instead of waiting for the next probe.
+    pub fn announce(&mut self) {
+        let free_bytes = self.free_bytes();
+        let usage: Vec<(QuotaId, u64)> = self.local_usage().into_iter().collect();
+        let members: Vec<NodeId> = self
+            .members
+            .keys()
+            .copied()
+            .filter(|n| *n != self.id)
+            .collect();
+        for node in members {
+            self.send(
+                node,
+                Message::Pong {
+                    free_bytes,
+                    usage: usage.clone(),
+                },
+            );
+        }
+        self.flush();
+    }
+
+    /// What this node knows of a peer: free space it reported, time since
+    /// it was last heard from, and whether it ever answered a probe.
+    #[must_use]
+    pub fn peer_info(&self, node: NodeId) -> Option<(u64, Time, bool)> {
+        self.peers.get(&node).map(|p| {
+            (
+                p.free_bytes,
+                self.now.saturating_sub(p.last_seen),
+                p.answered,
+            )
+        })
     }
 
     /// Measured uptime of a peer, once enough probes were made.

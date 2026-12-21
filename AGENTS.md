@@ -14,7 +14,8 @@ rednet est un système de fichiers distribué, chiffré de bout en bout, partag�
 - **Jalon 2 — simulation : fait** (`rednet-node`, `rednet-sim`) : nœud sans-IO, écriture en deux phases, audits, réparation et réencodage par responsable élu, scénarios de pannes validant l'invariant.
 - **Jalon 3 — registre : fait** (`rednet-registry`) : identités (phrase de 24 mots, appareils, récupération sociale), DAG d'opérations signées, rôles, invitations, délais d'opposition, quotas, délégations ; quotas et disponibilité mesurée côté nœud.
 - **Jalon 4 — réseau réel et démon : fait** (`rednet-net`, `rednetd`, `rednet-cli`) : transport iroh, démon persistant (fragments sur disque, journal du registre, instantané du nœud), API locale, commande `rednet` ; test d'intégration avec plusieurs démons réels.
-- Prochain jalon : **jalon 5 — arborescence chiffrée, versions, FUSE** (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation valide l'invariant de durabilité.
+- **Jalon 5 — arborescence, versions, FUSE : fait** (`rednet-fs`, `rednet-fuse`, enregistrements mutables dans `rednet-node`) : dossiers CRDT chiffrés, versions restaurables, copies de conflit, ramasse-miettes respectant la rétention, cache LRU et hors-ligne, montage FUSE ; commandes `rednet ls/upload/download/mount…`.
+- Prochain jalon : **jalon 6 — partage, espace public, audit** (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation valide l'invariant de durabilité.
 
 ## Organisation prévue du workspace
 
@@ -29,7 +30,8 @@ Workspace Cargo, un crate par responsabilité (à créer au fil des jalons) :
 | `rednet-net` | Transport iroh, protocoles entre nœuds | 4 |
 | `rednetd` | Démon (nœud de stockage et client) | 4 |
 | `rednet-cli` | Ligne de commande | 4 |
-| `rednet-fs` | Arborescence chiffrée, cache LRU, intégrations OS (FUSE, Cloud Files, File Provider) | 5, 7 |
+| `rednet-fs` | Arborescence chiffrée (CRDT), versions, conflits, rétention, cache LRU | 5 |
+| `rednet-fuse` | Disque virtuel Linux (FUSE) avec spool d'écritures | 5 |
 
 La logique métier (placement, réparation, registre, quotas) ne dépend **jamais** directement du réseau, du disque ou de l'horloge : elle passe par des traits injectables, pour pouvoir tourner dans `rednet-sim`.
 
