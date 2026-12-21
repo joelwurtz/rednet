@@ -2,7 +2,7 @@
 
 use rednet_core::redundancy::{RedundancyPolicy, Scheme};
 use rednet_node::Event;
-use rednet_sim::Sim;
+use rednet_sim::{PutError, Sim};
 
 fn photo(n: u8) -> Vec<u8> {
     (0..20_000u32)
@@ -259,4 +259,56 @@ fn random_failures_within_the_threshold_never_lose_data() {
             );
         }
     }
+}
+
+#[test]
+fn upload_beyond_the_quota_is_refused() {
+    let (mut sim, nodes) = registry(12, 8);
+    let client = nodes[0];
+    // Each photo costs about 20 kB × 8/5 = 32 kB of fragments.
+    sim.set_quotas(&[(client, 70_000)]);
+
+    // Usage reports travel with heartbeats: let them circulate between uploads.
+    assert!(sim.try_put(client, &photo(1)).is_ok());
+    sim.run_for(3_000);
+    assert!(sim.try_put(client, &photo(2)).is_ok());
+    sim.run_for(3_000);
+    let third = sim.try_put(client, &photo(3));
+
+    assert!(matches!(third, Err(PutError::QuotaExceeded)), "{third:?}");
+}
+
+#[test]
+fn member_without_quota_cannot_store_anything() {
+    let (mut sim, nodes) = registry(13, 6);
+    sim.set_quotas(&[(nodes[0], 1 << 30)]);
+
+    let result = sim.try_put(nodes[1], &photo(1));
+    assert!(matches!(result, Err(PutError::QuotaExceeded)), "{result:?}");
+}
+
+#[test]
+fn rarely_online_node_is_demoted_and_its_fragments_moved() {
+    let (mut sim, nodes) = registry(14, 8);
+    let object = sim.put(nodes[0], &photo(14));
+    let flaky = sim
+        .holders(object)
+        .into_iter()
+        .find(|n| *n != nodes[0])
+        .expect("holder");
+
+    // Online one third of the time: never dead, but far below 90 % uptime.
+    for _ in 0..40 {
+        sim.crash(flaky);
+        sim.run_for(6_000);
+        sim.restart(flaky);
+        sim.run_for(3_000);
+    }
+
+    assert!(sim.uptime(nodes[0], flaky).is_some_and(|u| u < 90));
+    assert!(
+        !sim.holders(object).contains(&flaky),
+        "flaky node still holds fragments"
+    );
+    assert!(sim.fully_healthy(object), "seed {}", sim.seed());
 }

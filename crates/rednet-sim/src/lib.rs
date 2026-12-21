@@ -17,7 +17,7 @@ use rednet_core::object::{self, Digest, Fragment, ObjectKey, RegistryId};
 use rednet_core::placement::{FailureDomain, NodeId};
 use rednet_core::redundancy::RedundancyPolicy;
 use rednet_node::{
-    Event, Located, MemStore, Member, Message, Node, NodeConfig, Output, SlotKey, Store,
+    Event, Located, MemStore, Member, Message, Node, NodeConfig, Output, QuotaId, SlotKey, Store,
     StoreError, Time,
 };
 
@@ -26,6 +26,15 @@ pub const REGISTRY: RegistryId = RegistryId::from_bytes([0x5e; 32]);
 
 /// Simulated time step.
 pub const STEP: Time = 250;
+
+/// Why a simulated upload failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutError {
+    /// The owner's quota is exhausted.
+    QuotaExceeded,
+    /// The upload did not complete.
+    Failed,
+}
 
 /// Store that can pretend to keep fragments while dropping them (cheater).
 #[derive(Debug, Default)]
@@ -76,6 +85,7 @@ pub fn sim_config(policy: RedundancyPolicy) -> NodeConfig {
         stage_ttl: 30_000,
         max_concurrent_repairs: 8,
         suspect_after_failures: 3,
+        uptime_window: 600_000,
         ..NodeConfig::new(REGISTRY)
     }
 }
@@ -217,7 +227,10 @@ impl Sim {
         seed[8..].copy_from_slice(&id.as_bytes()[..24]);
         Node::new(
             id,
-            sim_config(self.policy),
+            NodeConfig {
+                quota: QuotaId(*id.as_bytes()),
+                ..sim_config(self.policy)
+            },
             SimStore::default(),
             seed,
             self.now,
@@ -236,6 +249,57 @@ impl Sim {
         self.run_for(3_000);
     }
 
+    /// Gives each listed node's user a quota (in bytes); others get none.
+    pub fn set_quotas(&mut self, quotas: &[(NodeId, u64)]) {
+        let map: BTreeMap<QuotaId, u64> = quotas
+            .iter()
+            .map(|(n, q)| (QuotaId(*n.as_bytes()), *q))
+            .collect();
+        for n in self.nodes.values_mut() {
+            n.node.set_quotas(Some(map.clone()));
+        }
+    }
+
+    /// Like [`Self::put`], but returns failures instead of panicking.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the upload did not complete.
+    pub fn try_put(&mut self, client: NodeId, plaintext: &[u8]) -> Result<Digest, PutError> {
+        let scheme = self.node(client).plan().expect("plan").scheme();
+        let (manifest, fragments) =
+            object::encode(REGISTRY, plaintext, &self.key, scheme).expect("encode");
+        let id = manifest.id();
+        self.plaintexts.insert(id, plaintext.to_vec());
+        let start = self.events.len();
+        self.with_node(client, |n| n.put(manifest, fragments))
+            .expect("put");
+        let deadline = self.now + 30_000;
+        while self.now < deadline {
+            self.step();
+            for (node, event) in &self.events[start..] {
+                if *node != client {
+                    continue;
+                }
+                match event {
+                    Event::Durable { object } if *object == id => return Ok(id),
+                    Event::QuotaExceeded { object } if *object == id => {
+                        return Err(PutError::QuotaExceeded);
+                    }
+                    Event::PutFailed { object } if *object == id => return Err(PutError::Failed),
+                    _ => {}
+                }
+            }
+        }
+        Err(PutError::Failed)
+    }
+
+    /// Measured uptime of `of`, as seen by `observer`.
+    #[must_use]
+    pub fn uptime(&self, observer: NodeId, of: NodeId) -> Option<u8> {
+        self.node(observer).uptime_percent(of)
+    }
+
     /// Encrypts `plaintext` on `client` and uploads it. Returns the object
     /// once every fragment is durable.
     ///
@@ -243,30 +307,17 @@ impl Sim {
     ///
     /// Panics if the upload does not complete in simulated time.
     pub fn put(&mut self, client: NodeId, plaintext: &[u8]) -> Digest {
-        let scheme = self.node(client).plan().expect("plan").scheme();
-        let (manifest, fragments) =
-            object::encode(REGISTRY, plaintext, &self.key, scheme).expect("encode");
-        let id = manifest.id();
-        self.plaintexts.insert(id, plaintext.to_vec());
-        self.with_node(client, |n| n.put(manifest, fragments))
-            .expect("put");
-        let durable = self.run_until(
-            30_000,
-            |e| matches!(e, Event::Durable { object } if *object == id),
-        );
-        assert!(
-            durable,
-            "seed {}: upload of {id:?} did not complete",
-            self.seed
-        );
-        id
+        match self.try_put(client, plaintext) {
+            Ok(id) => id,
+            Err(error) => panic!("seed {}: upload failed: {error:?}", self.seed),
+        }
     }
 
     /// Reads `object` through `client` and decrypts it.
     pub fn get(&mut self, client: NodeId, object: Digest) -> Option<Vec<u8>> {
+        let start = self.events.len();
         self.with_node(client, |n| n.get(object)).ok()?;
         let mut result = None;
-        let start = self.events.len();
         let deadline = self.now + 30_000;
         while self.now < deadline && result.is_none() {
             self.step();
@@ -389,7 +440,7 @@ impl Sim {
                         seq: self.seq,
                         from,
                         to,
-                        message: MessageOrd(message),
+                        message: MessageOrd(*message),
                     }));
                 }
                 Output::Event(event) => self.events.push((from, event)),

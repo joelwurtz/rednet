@@ -3,6 +3,10 @@
 use rednet_core::object::{Digest, Fragment, Manifest};
 use rednet_core::placement::NodeId;
 
+/// Quota an object counts against: the owner's user identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct QuotaId(pub [u8; 32]);
+
 /// Where each fragment of an object lives, at a given epoch.
 ///
 /// Every repair or re-encoding produces a new epoch. Between two records of
@@ -17,6 +21,8 @@ pub struct PlacementRecord {
     pub holders: Vec<NodeId>,
     /// Node of the object's owner, told about placement changes.
     pub owner: NodeId,
+    /// Quota the object counts against (its owner's user identifier).
+    pub quota: QuotaId,
 }
 
 impl PlacementRecord {
@@ -25,6 +31,7 @@ impl PlacementRecord {
     pub fn tag(&self, manifest: &Manifest) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new_derive_key("rednet 2026-12 placement tag v1");
         hasher.update(&self.epoch.to_be_bytes());
+        hasher.update(&self.quota.0);
         for holder in &self.holders {
             hasher.update(holder.as_bytes());
         }
@@ -69,6 +76,8 @@ pub enum Refusal {
     Full,
     /// The fragment does not match its manifest or placement.
     Invalid,
+    /// The owner's quota is exhausted.
+    QuotaExceeded,
 }
 
 /// A message between two nodes.
@@ -76,10 +85,12 @@ pub enum Refusal {
 pub enum Message {
     /// Liveness probe.
     Ping,
-    /// Liveness answer, with the sender's free space.
+    /// Liveness answer, with the sender's free space and what it hosts.
     Pong {
         /// Bytes the sender can still accept.
         free_bytes: u64,
+        /// Bytes the sender hosts for each quota.
+        usage: Vec<(QuotaId, u64)>,
     },
     /// Asks the receiver to stage a fragment for `located`'s epoch.
     Store {

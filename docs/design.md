@@ -66,6 +66,9 @@ Le registre est l'état partagé du groupe :
 - **Pas de consensus** (pas de Raft) : impossible d'exiger une majorité en ligne avec des machines familiales.
 - Résolution déterministe des conflits : **la révocation l'emporte** ; à égalité, départage par hash. Tous les nœuds convergent vers le même état.
 - Le DAG constitue aussi le **journal d'audit du registre**.
+- **Délai d'opposition infalsifiable** : une action destructrice prend effet au plus tard de son heure déclarée et de l'heure où *ce nœud* l'a reçue, plus le délai. Un admin qui antidate une opération ne raccourcit donc pas la fenêtre pendant laquelle les autres peuvent l'annuler.
+- Une opération d'un appareil révoqué n'est valide que si elle est un **ancêtre** de la révocation (causalement antérieure). Les opérations concurrentes ou postérieures sont ignorées.
+- Un admin ne peut pas annuler sa propre action destructrice (un autre admin doit le faire).
 
 ### 4.3 Gouvernance
 
@@ -172,8 +175,9 @@ Lisible par les hébergeurs, il ne révèle ni le nom, ni le contenu, ni le prop
 ### 6.6 Quotas
 
 - Quota **proportionnel à l'espace fourni et prouvé**, multiplié par le ratio `k/n` du registre.
-- **Reçus signés** : un hébergeur qui accepte un fragment émet un reçu (identifiant de quota, taille, objet). Usage d'un membre = somme de ses reçus actifs.
-- Un hébergeur **refuse** un fragment si le quota publié par le registre est dépassé.
+- **Rapports d'usage** : chaque nœud publie, avec ses réponses aux sondes de vie, les octets qu'il héberge pour chaque quota (identifiant de quota = identifiant du propriétaire, porté par chaque placement). Les messages sont authentifiés par le transport (connexion chiffrée liée à la clé du nœud). Usage d'un membre = somme des derniers rapports de tous les nœuds.
+- Un hébergeur **refuse** un nouvel objet si l'usage du propriétaire plus le coût de l'objet entier (n fragments) dépasse son quota. Les réparations et réencodages d'objets existants ne sont jamais refusés. La comptabilité est à cohérence éventuelle : des envois simultanés peuvent dépasser le quota d'au plus la durée d'un tour de rapports.
+- **Disponibilité mesurée** : chaque nœud compte les sondes envoyées et répondues par pair, par tranches, sur une fenêtre glissante (30 jours). Sans au moins une demi-fenêtre d'historique, pas de verdict. Sous le seuil du registre, le nœud est rétrogradé : exclu du placement et du plan, ses fragments sont reconstruits ailleurs.
 - **Délégation de quota** : un membre peut céder une partie de son quota à un autre (signée, révocable, journalisée). Permet d'inclure des membres sans nœud fiable.
 
 ### 6.7 Preuves de stockage

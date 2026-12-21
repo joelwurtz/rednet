@@ -23,7 +23,7 @@ use rednet_core::placement::{self, Candidate, FailureDomain, NodeId, Request};
 use rednet_core::proof;
 use rednet_core::redundancy::{RedundancyPlan, RedundancyPolicy, Scheme};
 
-pub use message::{Located, Message, PlacementRecord, Refusal};
+pub use message::{Located, Message, PlacementRecord, QuotaId, Refusal};
 pub use store::{MemStore, SlotKey, Store, StoreError};
 
 /// Milliseconds since an arbitrary origin.
@@ -61,6 +61,12 @@ pub struct NodeConfig {
     pub max_concurrent_repairs: usize,
     /// Consecutive failed challenges after which a node is distrusted.
     pub suspect_after_failures: u32,
+    /// Measured uptime (%) below which a reliable node is demoted.
+    pub reliable_uptime_percent: u8,
+    /// Window over which uptime is measured.
+    pub uptime_window: Time,
+    /// Quota this node's user uploads against.
+    pub quota: QuotaId,
 }
 
 impl NodeConfig {
@@ -80,6 +86,9 @@ impl NodeConfig {
             stage_ttl: HOUR,
             max_concurrent_repairs: 4,
             suspect_after_failures: 3,
+            reliable_uptime_percent: 90,
+            uptime_window: 30 * DAY,
+            quota: QuotaId::default(),
         }
     }
 }
@@ -100,6 +109,11 @@ pub struct Member {
 pub enum Event {
     /// Every fragment of an uploaded object is stored: it is durable.
     Durable {
+        /// Object.
+        object: Digest,
+    },
+    /// An upload was refused: the owner's quota is exhausted.
+    QuotaExceeded {
         /// Object.
         object: Digest,
     },
@@ -153,7 +167,7 @@ pub enum Output {
         /// Recipient.
         to: NodeId,
         /// Message.
-        message: Message,
+        message: Box<Message>,
     },
     /// Event for the node's user.
     Event(Event),
@@ -176,11 +190,27 @@ pub enum ClientError {
     UnknownObject,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct PeerState {
     last_seen: Time,
     free_bytes: u64,
     failures: u32,
+    /// Pings sent and answered, per bucket of `uptime_window / 30`.
+    probes: BTreeMap<Time, (u32, u32)>,
+    usage: BTreeMap<QuotaId, u64>,
+}
+
+impl PeerState {
+    fn uptime_percent(&self) -> Option<u8> {
+        let (sent, answered) = self.probes.values().fold((0u64, 0u64), |(s, a), (ps, pa)| {
+            (s + u64::from(*ps), a + u64::from(*pa))
+        });
+        // Too little history (less than half the window): no verdict yet.
+        if sent < 10 || self.probes.len() < 15 {
+            return None;
+        }
+        u8::try_from(answered.min(sent) * 100 / sent).ok()
+    }
 }
 
 #[derive(Debug)]
@@ -281,6 +311,7 @@ pub struct Node<S: Store> {
     staged: BTreeMap<(Digest, u64), (Located, Time)>,
     catalog: BTreeMap<Digest, Located>,
     missing: BTreeSet<(Digest, u16)>,
+    quotas: Option<BTreeMap<QuotaId, u64>>,
     uploads: BTreeMap<Digest, Upload>,
     repairs: BTreeMap<Digest, Repair>,
     reads: BTreeMap<Digest, Read>,
@@ -309,6 +340,7 @@ impl<S: Store> Node<S> {
             staged: BTreeMap::new(),
             catalog: BTreeMap::new(),
             missing: BTreeSet::new(),
+            quotas: None,
             uploads: BTreeMap::new(),
             repairs: BTreeMap::new(),
             reads: BTreeMap::new(),
@@ -362,8 +394,7 @@ impl<S: Store> Node<S> {
         for node in self.members.keys() {
             self.peers.entry(*node).or_insert(PeerState {
                 last_seen: now,
-                free_bytes: 0,
-                failures: 0,
+                ..PeerState::default()
             });
         }
     }
@@ -415,6 +446,7 @@ impl<S: Store> Node<S> {
                 epoch: 1,
                 holders,
                 owner: self.id,
+                quota: self.config.quota,
             },
             manifest,
         };
@@ -473,7 +505,14 @@ impl<S: Store> Node<S> {
                 .copied()
                 .filter(|n| *n != self.id)
                 .collect();
+            let bucket = self.bucket();
+            let window = self.config.uptime_window;
+            let now = self.now;
             for node in others {
+                if let Some(peer) = self.peers.get_mut(&node) {
+                    peer.probes.entry(bucket).or_default().0 += 1;
+                    peer.probes.retain(|b, _| now.saturating_sub(*b) < window);
+                }
                 self.send(node, Message::Ping);
             }
         }
@@ -495,7 +534,10 @@ impl<S: Store> Node<S> {
         if to == self.id {
             self.loopback.push(message);
         } else {
-            self.outbox.push(Output::Send { to, message });
+            self.outbox.push(Output::Send {
+                to,
+                message: Box::new(message),
+            });
         }
     }
 
@@ -542,9 +584,78 @@ impl<S: Store> Node<S> {
     }
 
     fn is_suspect(&self, node: NodeId) -> bool {
-        self.peers
-            .get(&node)
-            .is_some_and(|p| p.failures >= self.config.suspect_after_failures)
+        self.peers.get(&node).is_some_and(|p| {
+            p.failures >= self.config.suspect_after_failures
+                || p.uptime_percent()
+                    .is_some_and(|u| u < self.config.reliable_uptime_percent)
+        })
+    }
+
+    fn bucket(&self) -> Time {
+        let size = (self.config.uptime_window / 30).max(1);
+        self.now / size * size
+    }
+
+    /// Bytes this node hosts for each quota (committed and staged).
+    fn local_usage(&self) -> BTreeMap<QuotaId, u64> {
+        let mut usage = BTreeMap::new();
+        let quota_of = |object: &Digest, epoch: u64| {
+            self.objects
+                .get(object)
+                .filter(|l| l.placement.epoch == epoch)
+                .or_else(|| self.staged.get(&(*object, epoch)).map(|(l, _)| l))
+                .map(|l| l.placement.quota)
+        };
+        for key in self.store.keys().unwrap_or_default() {
+            if let (Some(quota), Ok(Some(fragment))) =
+                (quota_of(&key.object, key.epoch), self.store.get(&key))
+            {
+                *usage.entry(quota).or_default() += fragment.bytes().len() as u64;
+            }
+        }
+        usage
+    }
+
+    /// Registry-wide usage of `quota`, from every node's latest report.
+    #[must_use]
+    pub fn usage(&self, quota: QuotaId) -> u64 {
+        let others: u64 = self
+            .peers
+            .iter()
+            .filter(|(node, _)| **node != self.id)
+            .filter_map(|(_, p)| p.usage.get(&quota))
+            .sum();
+        others + self.local_usage().get(&quota).copied().unwrap_or(0)
+    }
+
+    /// Sets each user's quota (from the registry). `None` disables quotas.
+    pub fn set_quotas(&mut self, quotas: Option<BTreeMap<QuotaId, u64>>) {
+        self.quotas = quotas;
+    }
+
+    /// Measured uptime of a peer, once enough probes were made.
+    #[must_use]
+    pub fn uptime_percent(&self, node: NodeId) -> Option<u8> {
+        self.peers.get(&node).and_then(PeerState::uptime_percent)
+    }
+
+    /// Drops every fragment counted against `quota` (purged member).
+    pub fn purge_quota(&mut self, quota: QuotaId) {
+        let purged: BTreeSet<Digest> = self
+            .objects
+            .values()
+            .chain(self.staged.values().map(|(l, _)| l))
+            .filter(|l| l.placement.quota == quota)
+            .map(|l| l.placement.object)
+            .collect();
+        for key in self.store.keys().unwrap_or_default() {
+            if purged.contains(&key.object) {
+                let _ = self.store.remove(&key);
+            }
+        }
+        self.objects.retain(|o, _| !purged.contains(o));
+        self.staged.retain(|(o, _), _| !purged.contains(o));
+        self.catalog.retain(|o, _| !purged.contains(o));
     }
 
     fn placement_candidates(&self) -> Vec<Candidate> {
@@ -603,11 +714,16 @@ impl<S: Store> Node<S> {
         match message {
             Message::Ping => {
                 let free_bytes = self.free_bytes();
-                self.send(from, Message::Pong { free_bytes });
+                let usage = self.local_usage().into_iter().collect();
+                self.send(from, Message::Pong { free_bytes, usage });
             }
-            Message::Pong { free_bytes } => {
+            Message::Pong { free_bytes, usage } => {
+                let bucket = self.bucket();
                 if let Some(peer) = self.peers.get_mut(&from) {
                     peer.free_bytes = free_bytes;
+                    peer.usage = usage.into_iter().collect();
+                    let probe = peer.probes.entry(bucket).or_default();
+                    probe.1 = (probe.1 + 1).min(probe.0);
                 }
             }
             Message::Store { located, fragment } => self.on_store(from, located, fragment),
@@ -620,9 +736,9 @@ impl<S: Store> Node<S> {
                 object,
                 epoch,
                 index,
-                ..
+                reason,
             } => {
-                self.on_refused(from, object, epoch, index);
+                self.on_refused(from, object, epoch, index, reason);
             }
             Message::Commit(located) => self.on_commit(from, located),
             Message::Version { object, epoch, tag } => self.on_version(from, object, epoch, tag),
@@ -698,6 +814,22 @@ impl<S: Store> Node<S> {
             index,
         };
         let already = self.store.get(&key).ok().flatten().is_some();
+        // Repairs and re-encodings of existing objects never count as new usage.
+        let existing = self.objects.contains_key(&object);
+        if !already
+            && !existing
+            && let Some(quotas) = &self.quotas
+        {
+            let limit = quotas.get(&located.placement.quota).copied().unwrap_or(0);
+            // The whole object counts, not only this host's fragment.
+            let object_cost =
+                located.manifest.fragment_len() * located.manifest.fragment_digests().len() as u64;
+            let needed = self.usage(located.placement.quota) + object_cost;
+            if needed > limit {
+                self.send(from, refuse(Refusal::QuotaExceeded));
+                return;
+            }
+        }
         if !already && fragment.bytes().len() as u64 > self.free_bytes() {
             self.send(from, refuse(Refusal::Full));
             return;
@@ -759,12 +891,24 @@ impl<S: Store> Node<S> {
         }
     }
 
-    fn on_refused(&mut self, from: NodeId, object: Digest, epoch: u64, index: u16) {
+    fn on_refused(
+        &mut self,
+        from: NodeId,
+        object: Digest,
+        epoch: u64,
+        index: u16,
+        reason: Refusal,
+    ) {
         if let Some(upload) = self.uploads.get(&object)
             && upload.located.placement.epoch == epoch
             && upload.located.placement.holders.get(usize::from(index)) == Some(&from)
         {
-            self.retry_upload(object);
+            if reason == Refusal::QuotaExceeded {
+                self.uploads.remove(&object);
+                self.emit(Event::QuotaExceeded { object });
+            } else {
+                self.retry_upload(object);
+            }
             return;
         }
         if let Some(repair) = self.repairs.get(&object)
@@ -1394,6 +1538,7 @@ impl<S: Store> Node<S> {
                 epoch: located.placement.epoch + 1,
                 holders,
                 owner: located.placement.owner,
+                quota: located.placement.quota,
             },
         };
         Some((next, fragments, pending))
