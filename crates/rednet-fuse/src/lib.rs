@@ -22,7 +22,9 @@ use fuser::{
 use rednet_fs::{Backend, Fs, FsError, Kind, Stat};
 use tokio::runtime::Handle;
 
-const TTL: Duration = Duration::from_secs(1);
+/// Attributes are never cached by the kernel: a file's size changes as soon
+/// as a write or a remote update lands, and a stale size truncates reads.
+const TTL: Duration = Duration::ZERO;
 
 fn errno(e: &FsError) -> Errno {
     match e {
