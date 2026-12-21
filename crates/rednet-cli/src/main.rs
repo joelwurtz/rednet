@@ -1,7 +1,6 @@
 //! `rednet`: command line for the local rednet daemon.
 
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
@@ -355,16 +354,37 @@ fn expand(dir: &str) -> PathBuf {
     }
 }
 
-fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    let socket = expand(&cli.dir).join("rednetd.sock");
-    let message = request(cli.command)?;
-    let mut stream = UnixStream::connect(&socket).with_context(|| {
+trait Channel: Read + Write {}
+impl<T: Read + Write> Channel for T {}
+
+#[cfg(unix)]
+fn connect(socket: &std::path::Path) -> anyhow::Result<Box<dyn Channel>> {
+    let stream = std::os::unix::net::UnixStream::connect(socket).with_context(|| {
         format!(
             "cannot reach rednetd at {} (is it running?)",
             socket.display()
         )
     })?;
+    Ok(Box::new(stream))
+}
+
+#[cfg(windows)]
+fn connect(_socket: &std::path::Path) -> anyhow::Result<Box<dyn Channel>> {
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "default".to_owned());
+    let pipe = format!(r"\\.\pipe\rednetd-{user}");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe)
+        .with_context(|| format!("cannot reach rednetd at {pipe} (is it running?)"))?;
+    Ok(Box::new(file))
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let socket = expand(&cli.dir).join("rednetd.sock");
+    let message = request(cli.command)?;
+    let mut stream = connect(&socket)?;
     writeln!(stream, "{message}")?;
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply)?;

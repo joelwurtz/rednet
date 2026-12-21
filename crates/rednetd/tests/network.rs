@@ -345,7 +345,12 @@ async fn two_devices_of_one_user_share_their_tree() {
 
     // Another member has their own, separate tree.
     let theirs = ok(&daemons[1], Request::Ls { path: "/".into() }).await;
-    let own: Vec<&Value> = theirs.as_array().expect("entries").iter().filter(|e| e["name"] != "Espace public").collect();
+    let own: Vec<&Value> = theirs
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|e| e["name"] != "Espace public")
+        .collect();
     assert!(own.is_empty(), "{own:?}");
 }
 

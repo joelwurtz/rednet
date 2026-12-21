@@ -29,6 +29,9 @@ zeroize.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 rednet-fuse = { path = "../rednet-fuse" }
 
+[target.'cfg(windows)'.dependencies]
+rednet-cloudfiles = { path = "../rednet-cloudfiles" }
+
 [dev-dependencies]
 tempfile = "3"
 

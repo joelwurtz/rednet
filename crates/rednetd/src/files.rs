@@ -31,6 +31,15 @@ pub async fn handle(fs: &Fs<DaemonBackend>, request: Request) -> anyhow::Result<
                     .collect(),
             ))
         }
+        Request::Stat { path } => {
+            let e = fs.stat(&path).await?;
+            Ok(json!({
+                "name": e.name,
+                "kind": if e.kind == Kind::Dir { "dir" } else { "file" },
+                "size": e.size,
+                "mtime": e.mtime,
+            }))
+        }
         Request::Mkdir { path } => {
             fs.mkdir(&path).await?;
             Ok(Value::Null)

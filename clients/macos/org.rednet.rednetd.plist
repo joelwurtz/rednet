@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- LaunchAgent starting rednetd with its data in the app group container,
+     where the sandboxed File Provider extension can reach its socket.
+     Replace TEAMID by the signing team identifier. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.rednet.rednetd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/rednet.app/Contents/MacOS/rednetd</string>
+        <string>--dir</string>
+        <string>~/Library/Group Containers/TEAMID.group.org.rednet/rednet</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>

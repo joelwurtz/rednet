@@ -2776,6 +2776,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rednet-cloudfiles"
+version = "0.1.0"
+dependencies = [
+ "rednet-fs",
+ "tokio",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "rednet-core"
 version = "0.1.0"
 dependencies = [
@@ -2873,6 +2883,7 @@ dependencies = [
  "clap",
  "hex",
  "postcard",
+ "rednet-cloudfiles",
  "rednet-core",
  "rednet-fs",
  "rednet-fuse",

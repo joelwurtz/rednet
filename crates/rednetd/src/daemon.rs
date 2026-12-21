@@ -186,6 +186,11 @@ pub enum Request {
     Audit,
     /// Stops the daemon.
     Shutdown,
+    /// Metadata of a file or directory of your tree.
+    Stat {
+        /// Path.
+        path: String,
+    },
     /// Lists a directory of your tree.
     Ls {
         /// Path ("/" for the root).
@@ -1340,14 +1345,24 @@ impl Actor {
         Ok(json!({ "mounted": mountpoint }))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    fn mount(&mut self, fs: FileSystem, mountpoint: &str) -> anyhow::Result<Value> {
+        self.mounted = None;
+        let session =
+            rednet_cloudfiles::mount(fs, tokio::runtime::Handle::current(), Path::new(mountpoint))?;
+        self.mounted = Some(Box::new(session));
+        Ok(json!({ "mounted": mountpoint }))
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     fn mount(&mut self, _fs: FileSystem, _mountpoint: &str) -> anyhow::Result<Value> {
-        bail!("mounting is only available on Linux for now")
+        bail!("on macOS, the tree appears in Finder through the rednet app (File Provider)")
     }
 
     fn on_request(&mut self, request: Request, reply: Reply) {
         match request {
             request @ (Request::Ls { .. }
+            | Request::Stat { .. }
             | Request::Mkdir { .. }
             | Request::Write { .. }
             | Request::Read { .. }
@@ -1631,6 +1646,7 @@ impl Actor {
                 ))
             }
             Request::Ls { .. }
+            | Request::Stat { .. }
             | Request::Mkdir { .. }
             | Request::Write { .. }
             | Request::Read { .. }

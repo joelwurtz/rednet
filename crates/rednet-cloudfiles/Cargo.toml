@@ -1,0 +1,38 @@
+[package]
+name = "rednet-cloudfiles"
+description = "Shows a rednet tree in Windows Explorer with on-demand files (Cloud Files API)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+rednet-fs = { path = "../rednet-fs" }
+tokio.workspace = true
+tracing.workspace = true
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_CloudFilters",
+    "Win32_Storage_FileSystem",
+    "Win32_System_CorrelationVector",
+    "Win32_System_IO",
+    "Win32_Security",
+] }
+
+# The Win32 layer needs `unsafe` (Cloud Files is a C API): the workspace
+# lints are repeated here with `unsafe_code` set to deny instead of forbid,
+# so that the `provider` module alone can allow it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = "warn"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"

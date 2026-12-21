@@ -16,7 +16,8 @@ rednet est un système de fichiers distribué, chiffré de bout en bout, partag�
 - **Jalon 4 — réseau réel et démon : fait** (`rednet-net`, `rednetd`, `rednet-cli`) : transport iroh, démon persistant (fragments sur disque, journal du registre, instantané du nœud), API locale, commande `rednet` ; test d'intégration avec plusieurs démons réels.
 - **Jalon 5 — arborescence, versions, FUSE : fait** (`rednet-fs`, `rednet-fuse`, enregistrements mutables dans `rednet-node`) : dossiers CRDT chiffrés, versions restaurables, copies de conflit, ramasse-miettes respectant la rétention, cache LRU et hors-ligne, montage FUSE ; commandes `rednet ls/upload/download/mount…`.
 - **Jalon 6 — partage, espace public, audit : fait** : partages de fichiers et dossiers en lecture ou écriture avec expiration, révocation par rotation de clés, jetons de parrainage de quota, espace public distribué par les admins avec règles auteur/admin, opérations de dossier signées et journal d'audit par dossier.
-- Prochain jalon : **jalon 7 — clients Windows (Cloud Files) et macOS (File Provider)** (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation valide l'invariant de durabilité.
+- **Jalon 7 — clients Windows et macOS : écrit.** Windows (`rednet-cloudfiles`, canal de contrôle par named pipe) compile et passe clippy pour `x86_64-pc-windows-msvc` via `cargo xwin`, mais **n'a pas encore été exécuté sur Windows**. macOS (`clients/macos/`, Swift) **n'a pas encore été compilé** (pas de Xcode sur la machine de développement).
+- Prochaines étapes : tester le client Windows sur une vraie machine Windows ; compiler, signer et tester l'extension macOS ; application mobile (hors v1). (voir `docs/design.md` §14). Respecte l'ordre des jalons : ne commence pas le réseau réel ou le FUSE avant que la simulation valide l'invariant de durabilité.
 
 ## Organisation prévue du workspace
 
@@ -33,6 +34,8 @@ Workspace Cargo, un crate par responsabilité (à créer au fil des jalons) :
 | `rednet-cli` | Ligne de commande | 4 |
 | `rednet-fs` | Arborescence chiffrée (CRDT), versions, conflits, rétention, cache LRU | 5 |
 | `rednet-fuse` | Disque virtuel Linux (FUSE) avec spool d'écritures | 5 |
+| `rednet-cloudfiles` | Disque virtuel Windows (Cloud Files API) : réconciliation testée partout, couche Win32 | 7 |
+| `clients/macos/` | App et extension File Provider (Swift) pour macOS | 7 |
 
 La logique métier (placement, réparation, registre, quotas) ne dépend **jamais** directement du réseau, du disque ou de l'horloge : elle passe par des traits injectables, pour pouvoir tourner dans `rednet-sim`.
 
@@ -46,7 +49,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Les trois doivent passer avant tout commit.
+Les trois doivent passer avant tout commit. Pour Windows, vérifier aussi :
+
+```bash
+cargo xwin clippy -p rednet-cloudfiles -p rednetd -p rednet-cli --target x86_64-pc-windows-msvc -- -D warnings
+```
 
 ## Règles non négociables
 
@@ -80,7 +87,7 @@ Les trois doivent passer avant tout commit.
 
 ## Style Rust
 
-- Édition 2024, `#![forbid(unsafe_code)]` partout sauf justification écrite (intégrations OS du jalon 5/7).
+- Édition 2024, `unsafe` interdit partout (lint `forbid` du workspace) sauf dans le module `provider` de `rednet-cloudfiles` (API C Cloud Files), où chaque bloc porte un commentaire `// SAFETY:`.
 - Erreurs : `thiserror` dans les bibliothèques, `anyhow` uniquement dans les binaires.
 - Async : `tokio`.
 - Code, identifiants et commentaires en **anglais** ; documentation de design en français.

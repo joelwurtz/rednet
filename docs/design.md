@@ -230,6 +230,9 @@ Chaque structure (fragment, manifeste, opération de registre, capability, reçu
 
 Ordre : Linux → Windows → macOS. Mobile hors v1.
 
+- **Windows** : racine de synchronisation Cloud Files en hydratation progressive. Chaque élément porte son chemin d'arborescence comme identité ; le contenu est servi par le rappel `FETCH_DATA` (lectures par plages), les suppressions et renommages locaux sont propagés par les notifications, et une boucle de réconciliation (toutes les 5 s) crée/rafraîchit les fichiers fantômes et envoie les modifications locales (fichiers « non synchronisés »). Le démon s'y pilote par un named pipe propre à l'utilisateur.
+- **macOS** : extension `NSFileProviderReplicatedExtension` qui transmet chaque opération Finder au démon (socket dans le conteneur de groupe d'apps) ; l'app hôte enregistre le domaine et signale les changements.
+
 ### 7.5 Cache local
 
 - **LRU**, taille configurable par l'utilisateur et par appareil.
