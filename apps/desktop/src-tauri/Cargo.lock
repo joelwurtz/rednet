@@ -3460,7 +3460,7 @@ checksum = "08ad765b21a08b1a8e5cdce052719188a23772bcbefb3c439f0baaf62c56ceac"
 
 [[package]]
 name = "rednet-client"
-version = "0.1.0"
+version = "0.0.1-alpha"
 dependencies = [
  "base64 0.22.1",
  "rednet-fs",
@@ -3471,7 +3471,7 @@ dependencies = [
 
 [[package]]
 name = "rednet-cloudfiles"
-version = "0.1.0"
+version = "0.0.1-alpha"
 dependencies = [
  "rednet-fs",
  "tokio",
@@ -3482,7 +3482,7 @@ dependencies = [
 
 [[package]]
 name = "rednet-core"
-version = "0.1.0"
+version = "0.0.1-alpha"
 dependencies = [
  "bao",
  "blake3",
@@ -3496,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "rednet-desktop"
-version = "0.1.0"
+version = "0.0.1-alpha"
 dependencies = [
  "block2",
  "objc2",
@@ -3519,7 +3519,7 @@ dependencies = [
 
 [[package]]
 name = "rednet-fs"
-version = "0.1.0"
+version = "0.0.1-alpha"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -3534,7 +3534,7 @@ dependencies = [
 
 [[package]]
 name = "rednet-registry"
-version = "0.1.0"
+version = "0.0.1-alpha"
 dependencies = [
  "bip39",
  "blahaj",

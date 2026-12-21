@@ -12,7 +12,27 @@ env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
 
 jobs:
+  # The release exists before any job uploads to it. Tags with a suffix
+  # (v0.0.1-alpha) are pre-releases. It stays a draft until published by hand.
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && exit 0
+          flags="--draft --generate-notes"
+          case "$TAG" in *-*) flags="$flags --prerelease" ;; esac
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "rednet $TAG" $flags
+
   bundles:
+    needs: release
+    # Manual runs skip the release job.
+    if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +72,7 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: rednet ${{ github.ref_name }}
           releaseDraft: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
       - name: Installers (test build)
         if: "!startsWith(github.ref, 'refs/tags/')"
         uses: tauri-apps/tauri-action@v0
@@ -66,6 +87,8 @@ jobs:
 
   # Static binaries for servers and NAS (scripts/install.sh, Docker image).
   server:
+    needs: release
+    if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -134,7 +157,7 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/rednet
           tags: |
             type=semver,pattern={{version}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-') }}
             type=sha
       - uses: docker/build-push-action@v6
         with:
