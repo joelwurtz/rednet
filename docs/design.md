@@ -35,6 +35,7 @@ Pour l'utilisateur, rednet ressemble à Google Drive : un disque virtuel natif, 
 - Un contenu déjà lu peut avoir été copié : la révocation et l'expiration ne protègent que l'accès **futur**.
 - Les lectures ne sont pas traçables de façon fiable (on sait qu'un nœud a récupéré des fragments, pas qui a déchiffré quoi).
 - Les relais et hébergeurs voient des métadonnées réseau (IP, volumes, horaires).
+- Les hébergeurs voient la taille exacte de chaque objet scellé. Les frontières à clé limitent la reconnaissance de fichiers connus ; un rembourrage par paliers de taille pourra être ajouté dans une version de format ultérieure.
 
 ## 3. Identités
 
@@ -124,6 +125,7 @@ n fragments ──► placement sur n nœuds fiables distincts (domaines de pann
 - **Déduplication uniquement intra-utilisateur** (jamais entre utilisateurs : le chiffrement convergent révèlerait qui possède quel fichier).
 - **Chiffrement déterministe (type SIV)** : le nonce (192 bits) est dérivé par BLAKE3 (sous-clé de la clé de l'objet) de **toutes** les entrées du chiffrement : données associées (version de format + identifiant du registre) et contenu en clair. Les données associées lient chaque objet à son registre. Un même contenu sous une même clé donne donc le même objet (déduplication possible entre les appareils d'un même utilisateur), et deux contenus différents ne partagent jamais de nonce. Seule fuite : l'égalité de deux contenus chiffrés sous la même clé.
 - **Identifiant d'objet** = BLAKE3 des octets scellés (nonce + texte chiffré + tag). Le manifeste contient l'empreinte de chaque fragment : un fragment altéré est écarté avant reconstruction et ne compte pas dans les k nécessaires.
+- **Découpage par contenu** (FastCDC) : blocs de 256 Kio à 4 Mio, 1 Mio en moyenne ; un objet fait au plus 64 Mio. Les frontières sont **à clé** (graine dérivée d'un secret propre à l'utilisateur) : avec une table publique, la suite des tailles de blocs d'un fichier connu permettrait à un hébergeur de reconnaître qu'un utilisateur le stocke.
 - **Réplication** (moins de 4 nœuds fiables) : chaque fragment est une copie complète des octets scellés, lisible seule.
 
 ### 6.2 Redondance adaptative
